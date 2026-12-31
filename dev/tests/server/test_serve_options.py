@@ -202,10 +202,12 @@ OPTIONS = {
             "AUTO": None,
             "off": "off",
             "OFF": "off",
+            "2K": 2048,
             "512K": 524288,
-            "2M": 2000000,
+            "2M": 2097152,
+            "16M": 16777216,
         },
-        ("0", "1", "-1", "on", "17M", "1.5M", "bad", ""),
+        ("0", "1", "2047", "-1", "on", "17M", "1.5M", "bad", ""),
     ),
     "--ple-memory": values(
         "--ple-memory",
@@ -478,6 +480,27 @@ class ServeOptionsTests(unittest.TestCase):
             (
                 serve_options.DEFAULT_CACHE_HISTORY_SPACING,
                 serve_options.MIN_CACHE_HISTORY_SPACING,
+            ),
+        )
+
+    def test_cross_lookup_bounds_are_the_engines(self):
+        # CrossLookupConfig::kMinimumTokens aliases ExecutionLimits::prefillTokenBudget.
+        model_hpp = (ROOT / "runtime/model/Model.hpp").read_text()
+        exec_geo = (ROOT / "runtime/metal/abi/ExecutionGeometry.h").read_text()
+        prefill_budget = int(
+            re.search(r"#define SPLASH_PREFILL_TOKEN_BUDGET (\d+)u", exec_geo).group(1)
+        )
+        max_shift = int(
+            re.search(r"kMaximumTokens = 16U << (\d+);", model_hpp).group(1)
+        )
+        self.assertIn(
+            "kMinimumTokens = ExecutionLimits::prefillTokenBudget;", model_hpp
+        )
+        self.assertEqual(
+            (prefill_budget, 16 << max_shift),
+            (
+                serve_options.MIN_CROSS_LOOKUP_TOKENS,
+                serve_options.MAX_CROSS_LOOKUP_TOKENS,
             ),
         )
 

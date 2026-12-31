@@ -28,13 +28,14 @@ constexpr std::array<uint64_t, 12> kNgramMults = {
   return x ^ (x >> 31);
 }
 
-[[nodiscard]] inline uint64_t hash5(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, uint32_t t4) noexcept {
+[[nodiscard]] inline uint64_t hash5(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, uint32_t t4,
+                                    uint64_t sHash) noexcept {
   uint64_t h = uint64_t{t0} * kNgramMults[0];
   h ^= uint64_t{t1} * kNgramMults[1];
   h ^= uint64_t{t2} * kNgramMults[2];
   h ^= uint64_t{t3} * kNgramMults[3];
   h ^= uint64_t{t4} * kNgramMults[4];
-  return mix64(h);
+  return mix64(h ^ sHash);
 }
 
 [[nodiscard]] inline uint16_t makeSessionTag(uint64_t requestId) noexcept {
@@ -152,12 +153,10 @@ std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept 
   return std::span(tokens_).subspan(begin, std::min<size_t>(count, tokens_.size() - begin));
 }
 
-GlobalLookupIndex::GlobalLookupIndex(uint32_t totalTokens, uint32_t minimumMatch)
-    : cap_(totalTokens >= 2 ? std::bit_floor(totalTokens) : 0),
+GlobalLookupIndex::GlobalLookupIndex(uint32_t capacity, uint32_t minimumMatch)
+    : cap_(capacity >= 2 ? std::bit_floor(capacity) : 0),
       mask_(cap_ ? cap_ - 1 : 0),
       mirror_(std::min<uint32_t>(cap_, kMirrorTail)),
-      buckets5_(cap_),
-      mask5_(buckets5_ ? buckets5_ - 1 : 0),
       buckets12_(cap_ / 2),
       mask12_(buckets12_ ? buckets12_ - 1 : 0),
       minimumMatch_(std::clamp(minimumMatch, kCrossMinimumMatch, kLongestMatch)) {}
@@ -166,7 +165,7 @@ void GlobalLookupIndex::ensureAllocated() {
   if (!ring_.empty() || !cap_)
     return;
   ring_.assign(size_t{cap_} + mirror_, kBoundarySentinel);
-  table5_.assign(size_t{buckets5_} * kWays5, Slot{});
+  table5_.assign(size_t{cap_} * kWays5, Slot{});
   table12_.assign(size_t{buckets12_} * kWays12, Slot{});
 }
 
@@ -176,6 +175,7 @@ void GlobalLookupIndex::resetContents() noexcept {
   std::ranges::fill(table12_, Slot{});
   saltSpans_.clear();
   head_ = 1;
+  minLivePos_ = 1;
   ++generation_;
   runLength_ = 0;
   lastRequestId_ = 0;
@@ -183,14 +183,9 @@ void GlobalLookupIndex::resetContents() noexcept {
 }
 
 void GlobalLookupIndex::pruneSaltSpans() noexcept {
-  if (saltSpans_.size() <= 64 || head_ <= cap_)
-    return;
-  const uint64_t oldestLive = head_ - cap_;
-  size_t drop = 0;
-  while (drop + 1 < saltSpans_.size() && uint64_t{saltSpans_[drop + 1].startPos} <= oldestLive)
-    ++drop;
-  if (drop)
-    saltSpans_.erase(saltSpans_.begin(), saltSpans_.begin() + static_cast<std::ptrdiff_t>(drop));
+  const uint64_t oldest = oldestLivePos();
+  while (saltSpans_.size() > 1 && uint64_t{saltSpans_[1].startPos} <= oldest)
+    saltSpans_.pop_front();
 }
 
 ModelCacheSalt GlobalLookupIndex::saltOf(uint32_t absPos) const noexcept {
@@ -205,6 +200,7 @@ ModelCacheSalt GlobalLookupIndex::saltOf(uint32_t absPos) const noexcept {
 
 template <uint32_t Ways>
 void GlobalLookupIndex::insertSlot(Slot *bucket, uint32_t pos, uint16_t sTag, uint16_t tHash) noexcept {
+  const uint64_t oldest = oldestLivePos();
   uint32_t oldestAll = 0;
   uint32_t oldestAllPos = std::numeric_limits<uint32_t>::max();
   uint32_t oldestSame = 0;
@@ -219,7 +215,7 @@ void GlobalLookupIndex::insertSlot(Slot *bucket, uint32_t pos, uint16_t sTag, ui
       return;
     }
     // Prefer empty or expired slot immediately.
-    if (!s.absPos || (head_ - uint64_t{s.absPos} > cap_)) {
+    if (!s.absPos || uint64_t{s.absPos} < oldest) {
       bucket[w] = {pos, sTag, tHash};
       return;
     }
@@ -242,9 +238,14 @@ void GlobalLookupIndex::insertSlot(Slot *bucket, uint32_t pos, uint16_t sTag, ui
 }
 
 void GlobalLookupIndex::append(uint64_t requestId, ModelCacheSalt salt, std::span<const uint32_t> tokens,
-                               bool contiguous) {
+                               bool contiguous, AwakeClock::time_point now) {
   if (!cap_ || tokens.empty())
     return;
+  if (reclaimCooldownUntil_) {
+    if (now < *reclaimCooldownUntil_)
+      return;
+    reclaimCooldownUntil_.reset();
+  }
   ensureAllocated();
   if (tokens.size() > cap_) {
     tokens = tokens.last(cap_);
@@ -261,8 +262,12 @@ void GlobalLookupIndex::append(uint64_t requestId, ModelCacheSalt salt, std::spa
     runLength_ = 0;
   }
   if (saltSpans_.empty() || saltSpans_.back().salt != salt) {
-    saltSpans_.push_back({static_cast<uint32_t>(head_), salt});
     pruneSaltSpans();
+    if (saltSpans_.size() >= kMaxSaltSpans) {
+      saltSpans_.pop_front();
+      minLivePos_ = std::max(minLivePos_, saltSpans_.front().startPos);
+    }
+    saltSpans_.push_back({static_cast<uint32_t>(head_), salt});
   }
 
   const uint16_t sTag = makeSessionTag(requestId);
@@ -283,8 +288,8 @@ void GlobalLookupIndex::append(uint64_t requestId, ModelCacheSalt salt, std::spa
       const uint32_t t2 = ring_[(pos - 2) & mask_];
       const uint32_t t3 = ring_[(pos - 3) & mask_];
       const uint32_t t4 = ring_[(pos - 4) & mask_];
-      const uint64_t h5 = mix64(hash5(t0, t1, t2, t3, t4) ^ sHash);
-      insertSlot<kWays5>(table5_.data() + ((h5 & mask5_) * kWays5), pos, sTag,
+      const uint64_t h5 = hash5(t0, t1, t2, t3, t4, sHash);
+      insertSlot<kWays5>(table5_.data() + ((h5 & mask_) * kWays5), pos, sTag,
                          static_cast<uint16_t>(h5 >> 48));
 
       if (runLength_ >= 12) {
@@ -303,45 +308,29 @@ void GlobalLookupIndex::append(uint64_t requestId, ModelCacheSalt salt, std::spa
   lastSalt_ = salt;
 }
 
-void GlobalLookupIndex::appendBoundary() {
-  if (!cap_ || ring_.empty())
-    return;
-  if (head_ + 2 >= kRingRebaseHead) {
-    resetContents();
-    return;
-  }
-  if (head_ > 1 && ring_[static_cast<uint32_t>(head_ - 1) & mask_] != kBoundarySentinel) {
-    writeRing(static_cast<uint32_t>(head_) & mask_, kBoundarySentinel);
-    ++head_;
-  }
-  runLength_ = 0;
-  lastRequestId_ = 0;
-}
-
-void GlobalLookupIndex::clear() noexcept {
-  static_cast<void>(reclaimMemory());
-}
-
 uint64_t GlobalLookupIndex::approximateHostBytes() const noexcept {
   if (ring_.empty())
     return 0;
   return uint64_t{ring_.size()} * sizeof(uint32_t) + uint64_t{table5_.size()} * sizeof(Slot) +
-         uint64_t{table12_.size()} * sizeof(Slot);
+         uint64_t{table12_.size()} * sizeof(Slot) + uint64_t{saltSpans_.size()} * sizeof(SaltSpan);
 }
 
-uint64_t GlobalLookupIndex::reclaimMemory() noexcept {
+uint64_t GlobalLookupIndex::reclaimMemory(AwakeClock::time_point now) noexcept {
   const uint64_t freed = approximateHostBytes();
   if (!freed)
     return 0;
   std::vector<uint32_t>().swap(ring_);
   std::vector<Slot>().swap(table5_);
   std::vector<Slot>().swap(table12_);
-  std::vector<SaltSpan>().swap(saltSpans_);
+  std::deque<SaltSpan>().swap(saltSpans_);
   head_ = 1;
+  minLivePos_ = 1;
   ++generation_;
   runLength_ = 0;
   lastRequestId_ = 0;
   lastSalt_ = {};
+  if (reclaimCooldown_ > AwakeClock::duration::zero())
+    reclaimCooldownUntil_ = now + reclaimCooldown_;
   return freed;
 }
 
@@ -358,6 +347,7 @@ GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint3
   if (tailRun < minimumMatch_)
     return {};
 
+  const uint64_t oldest = oldestLivePos();
   const uint16_t excludeTag = makeSessionTag(excludeRequestId);
   const uint64_t sHash = saltHash(salt);
   CrossMatch best{};
@@ -370,12 +360,11 @@ GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint3
         continue;
       if (excludeTag && s.sessionTag == excludeTag)
         continue;
-      const uint64_t age = head_ - uint64_t{s.absPos};
-      if (age == 0 || age > cap_)
+      if (uint64_t{s.absPos} < oldest || uint64_t{s.absPos} >= head_)
         continue;
       if (saltOf(s.absPos) != salt)
         continue;
-      const uint64_t maxValidBack = std::min<uint64_t>(uint64_t{cap_} - age + 1, uint64_t{s.absPos});
+      const uint64_t maxValidBack = uint64_t{s.absPos} - oldest + 1;
       const uint32_t maxBack = static_cast<uint32_t>(std::min<uint64_t>(tailRun, maxValidBack));
       if (maxBack < minimumMatch_ || maxBack < best.length)
         continue;
@@ -412,8 +401,8 @@ GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint3
   }
 
   // Probe 5-gram table.
-  const uint64_t h5 = mix64(hash5(tail[n - 1], tail[n - 2], tail[n - 3], tail[n - 4], tail[n - 5]) ^ sHash);
-  evalBucket(table5_.data() + ((h5 & mask5_) * kWays5), kWays5, static_cast<uint16_t>(h5 >> 48));
+  const uint64_t h5 = hash5(tail[n - 1], tail[n - 2], tail[n - 3], tail[n - 4], tail[n - 5], sHash);
+  evalBucket(table5_.data() + ((h5 & mask_) * kWays5), kWays5, static_cast<uint16_t>(h5 >> 48));
   return best;
 }
 
@@ -422,12 +411,13 @@ GlobalLookupIndex::CrossMatch GlobalLookupIndex::advanceCursor(uint32_t prevEnd,
                                                                ModelCacheSalt salt,
                                                                uint64_t expectedGeneration) const noexcept {
   if (!cap_ || ring_.empty() || !prevEnd || !prevLength || newlyCommitted.empty() ||
-      expectedGeneration != generation_) {
+      newlyCommitted.size() > cap_ || expectedGeneration != generation_) {
     return {};
   }
+  const uint64_t oldest = oldestLivePos();
   const uint64_t newEnd = uint64_t{prevEnd} + newlyCommitted.size();
   // Require both prevEnd and newEnd (plus at least one continuation token past newEnd) to remain live.
-  if (newEnd + 1 >= head_ || head_ - uint64_t{prevEnd} > cap_)
+  if (uint64_t{prevEnd} < oldest || newEnd + 1 >= head_)
     return {};
   if (saltOf(prevEnd) != salt || saltOf(static_cast<uint32_t>(newEnd)) != salt)
     return {};
@@ -446,8 +436,7 @@ GlobalLookupIndex::CrossMatch GlobalLookupIndex::advanceCursor(uint32_t prevEnd,
 std::span<const uint32_t> GlobalLookupIndex::proposals(CrossMatch match, uint32_t count) const noexcept {
   if (!match.length || !count || ring_.empty())
     return {};
-  const uint64_t age = head_ - uint64_t{match.end};
-  if (age == 0 || age > cap_)
+  if (uint64_t{match.end} < oldestLivePos() || uint64_t{match.end} >= head_)
     return {};
   const uint64_t startPos = uint64_t{match.end} + 1;
   const uint64_t available = head_ > startPos ? head_ - startPos : 0;

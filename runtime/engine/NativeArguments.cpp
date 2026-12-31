@@ -269,9 +269,6 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
   result.prefillCommandMilliseconds = !boundPrefill   ? kUnboundedPrefillCommand
                                       : prefillBound ? static_cast<double>(prefillBound)
                                                      : kDefaultPrefillCommandMilliseconds;
-  // Deterministic parity mode never shares state across concurrent requests.
-  if (resources.verifyRows == model::VerifyRows::All)
-    resources.crossLookup = {.mode = model::CrossLookupConfig::Mode::Off};
   if (aneFfnMinimumRows && !aneFfnShare)
     throw UsageError("--ane-ffn-minimum-rows requires --ane-ffn-share");
   if (aneFfnShare && !resources.aneFfn.enabled)

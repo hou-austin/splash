@@ -226,6 +226,7 @@ PROMETHEUS_SERIES = {
 
 # Rendered whenever the optional section is present in the native status.
 OPTIONAL_PROMETHEUS_SERIES = {
+    "splash_cross_lookup_capacity_tokens": ("cross_lookup", "capacity_tokens"),
     "splash_cross_lookup_ring_tokens": ("cross_lookup", "ring_tokens"),
     "splash_cross_lookup_host_bytes": ("cross_lookup", "host_bytes"),
     "splash_cross_lookup_reclaimed_total": ("cross_lookup", "reclaimed"),

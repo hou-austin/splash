@@ -728,56 +728,53 @@ inline constexpr uint64_t kRuntimeOverheadReserveBytes = 512ULL << 20;
 inline constexpr uint64_t kLookupIndexTokenBytes = 89;
 // Exact bytes per ring token: 4-byte token + 4x8-byte 5-gram ways + half-density 2x8-byte 12-gram ways.
 inline constexpr uint64_t kGlobalLookupTokenBytes = 44;
+// Fixed host overhead of the cross-session ring: 64-token wraparound mirror tail + 4096 bounded salt spans (24 B each).
+inline constexpr uint64_t kGlobalLookupOverheadBytes = 64ULL * sizeof(uint32_t) + 4096ULL * 24ULL;
 
 // Cross-session prompt lookup configuration for the shared circular ring index.
 struct CrossLookupConfig final {
   enum class Mode : uint8_t { Auto, Off, Tokens };
 
-  static constexpr uint32_t kMinimumTokens = 2;
+  static constexpr uint32_t kMinimumTokens = ExecutionLimits::prefillTokenBudget;
   static constexpr uint32_t kMaximumTokens = 16U << 20;
   // Same 1/32 elastic-headroom cap as ModelMemoryPlan::joinedPart so automatic sizing never crowds KV.
   static constexpr uint32_t kAutoHeadroomPart = 32;
-  static constexpr uint32_t kDefaultMinimumMatch = 5;
 
   Mode mode = Mode::Off;
   uint32_t totalTokens = 0;
-  uint32_t minimumMatch = kDefaultMinimumMatch;
 
   [[nodiscard]] constexpr bool enabled() const noexcept {
     return mode == Mode::Tokens && totalTokens >= kMinimumTokens;
   }
 
   [[nodiscard]] static constexpr uint64_t hostBytesFor(uint32_t tokens) noexcept {
-    return uint64_t{tokens} * kGlobalLookupTokenBytes;
+    return tokens ? uint64_t{tokens} * kGlobalLookupTokenBytes + kGlobalLookupOverheadBytes : 0;
   }
 
   [[nodiscard]] constexpr uint64_t hostBytes() const noexcept {
     return enabled() ? hostBytesFor(totalTokens) : 0;
   }
 
-  // Power-of-two ring capacity for `config`. Auto targets two full contexts per lane, capped at
-  // 1/kAutoHeadroomPart of elastic headroom so it never shrinks planned KV or starves weights.
-  [[nodiscard]] static constexpr uint32_t resolveTokens(const CrossLookupConfig &config, uint32_t lanes,
-                                                        uint64_t plannedContextTokens,
-                                                        uint64_t dynamicHeadroomBytes) noexcept {
-    if (config.mode == Mode::Off)
+  // Power-of-two ring capacity. Auto targets two full contexts per lane, capped at 1/kAutoHeadroomPart of
+  // elastic headroom so it never shrinks planned KV or starves weights.
+  [[nodiscard]] constexpr uint32_t resolveTokens(uint32_t lanes, uint64_t plannedContextTokens,
+                                                 uint64_t dynamicHeadroomBytes) const noexcept {
+    if (mode == Mode::Off)
       return 0;
-    if (config.mode == Mode::Tokens) {
-      if (config.totalTokens < kMinimumTokens)
+    if (mode == Mode::Tokens) {
+      if (totalTokens < kMinimumTokens)
         return 0;
-      return std::bit_floor(std::clamp(config.totalTokens, kMinimumTokens, kMaximumTokens));
+      return std::bit_floor(std::clamp(totalTokens, kMinimumTokens, kMaximumTokens));
     }
-    const uint64_t maxByHeadroom = (dynamicHeadroomBytes / kAutoHeadroomPart) / kGlobalLookupTokenBytes;
-    if (maxByHeadroom < ExecutionLimits::prefillTokenBudget || !lanes || !plannedContextTokens)
+    const uint64_t budgetBytes = dynamicHeadroomBytes / kAutoHeadroomPart;
+    if (budgetBytes <= kGlobalLookupOverheadBytes || !lanes || !plannedContextTokens)
+      return 0;
+    const uint64_t maxByHeadroom = (budgetBytes - kGlobalLookupOverheadBytes) / kGlobalLookupTokenBytes;
+    if (maxByHeadroom < kMinimumTokens)
       return 0;
     const uint64_t target = 2ULL * uint64_t{lanes} * plannedContextTokens;
     const uint64_t bounded = std::min({target, maxByHeadroom, uint64_t{kMaximumTokens}});
     return static_cast<uint32_t>(std::bit_floor(bounded));
-  }
-
-  [[nodiscard]] constexpr uint32_t resolveTokens(uint32_t lanes, uint64_t plannedContextTokens,
-                                                 uint64_t dynamicHeadroomBytes) const noexcept {
-    return resolveTokens(*this, lanes, plannedContextTokens, dynamicHeadroomBytes);
   }
 
   bool operator==(const CrossLookupConfig &) const = default;
@@ -821,7 +818,7 @@ struct ModelTelemetry final {
   bool verifyBudget = false;
   // Cross-session prompt lookup configuration and counters.
   bool crossLookupEnabled = false;
-  uint32_t crossLookupTotalTokens = 0;
+  uint32_t crossLookupCapacityTokens = 0;
   uint64_t crossLookupRingTokens = 0;
   uint64_t crossLookupHostBytes = 0;
   uint64_t crossLookupReclaimedCount = 0;
@@ -979,6 +976,8 @@ public:
       bytes += buffer;
     return bytes;
   }
+  // Releases optional host-RAM caches under host memory pressure; outside Metal's memory ledger.
+  virtual void releaseHostCaches() noexcept {}
   // Reads a little for later requests; false once nothing is left to read.
   [[nodiscard]] virtual bool readIdle() { return false; }
   // Stable for the model's lifetime.

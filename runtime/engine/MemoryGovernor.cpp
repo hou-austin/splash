@@ -180,7 +180,8 @@ MemoryGovernor::MemoryGovernor(metal::MetalBackend &backend, const EngineMemoryB
     : MemoryGovernor(backend, budget.hardBudgetBytes,
                      EngineMemoryPolicy::hostAvailableReserveBytes(budget.physicalMemoryBytes),
                      EngineMemoryPolicy::hostSpareReserveBytes(budget.physicalMemoryBytes), std::move(hostMemory),
-                     budget.pipelineReserveBytes + budget.runtimeOverheadReserveBytes, budget.streamedTableBytes) {}
+                     budget.pipelineReserveBytes + budget.runtimeOverheadReserveBytes,
+                     budget.streamedTableBytes + budget.crossLookupBytes) {}
 
 uint64_t MemoryGovernor::chargedBytes() const noexcept {
   const metal::MetalMemoryStats memory = backend_.memoryStats();

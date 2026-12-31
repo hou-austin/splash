@@ -1790,18 +1790,20 @@ TEST(ContextBoundNames) {
 TEST(CrossLookupMemoryBudget) {
   const ModelMemoryProfile disabled = model();
   const EngineMemoryPlan basePlan = test::requireMemoryPlan(device(), disabled);
-  require(basePlan.breakdown().crossLookupBytes == 0 &&
+  require(basePlan.breakdown().crossLookupBytes == 0 && basePlan.breakdown().crossLookupTokens == 0 &&
               test::jsonOf(basePlan).find("cross_lookup_bytes") == std::string::npos,
           "disabled cross-lookup unexpectedly changed memory plan or JSON");
 
   ModelMemoryProfile enabled = model();
   const splash::model::CrossLookupConfig config{.mode = splash::model::CrossLookupConfig::Mode::Tokens,
                                                 .totalTokens = 524288};
+  enabled.footprint.crossLookupTokens = config.totalTokens;
   enabled.footprint.crossLookupBytes = config.hostBytes();
   const EngineMemoryPlan crossPlan = test::requireMemoryPlan(device(), enabled);
   const auto &base = basePlan.breakdown();
   const auto &cross = crossPlan.breakdown();
-  require(cross.crossLookupBytes == 524288ULL * splash::model::kGlobalLookupTokenBytes &&
+  require(cross.crossLookupTokens == 524288 &&
+              cross.crossLookupBytes == splash::model::CrossLookupConfig::hostBytesFor(524288) &&
               cross.fixedRuntimeBytes == base.fixedRuntimeBytes + cross.crossLookupBytes &&
               cross.dynamicBudgetBytes == base.dynamicBudgetBytes - cross.crossLookupBytes,
           "enabled cross-lookup did not deduct exact host ceiling from dynamic budget");
@@ -1809,6 +1811,24 @@ TEST(CrossLookupMemoryBudget) {
   require(json.find("\"cross_lookup_bytes\":" + std::to_string(cross.crossLookupBytes)) != std::string::npos &&
               cross.describe().find("cross-session lookup index:") != std::string::npos,
           "enabled cross-lookup bytes missing from memory plan JSON or description");
+
+  // Tight-RAM auto safety: deriving auto tokens from surplus above minimumDynamicBytes never fails a valid plan.
+  const uint64_t tightLimit = base.minimumRequiredBytes + 4 * kMiB;
+  const EngineMemoryPlan tightBase = test::requireMemoryPlan(device(), disabled, tightLimit);
+  const uint64_t surplus =
+      tightBase.breakdown().dynamicBudgetBytes > tightBase.breakdown().minimumDynamicBytes
+          ? tightBase.breakdown().dynamicBudgetBytes - tightBase.breakdown().minimumDynamicBytes
+          : 0;
+  const uint64_t autoHeadroom =
+      std::min(tightBase.breakdown().dynamicBudgetBytes, surplus * splash::model::CrossLookupConfig::kAutoHeadroomPart);
+  const uint32_t autoTokens =
+      splash::model::CrossLookupConfig{.mode = splash::model::CrossLookupConfig::Mode::Auto}.resolveTokens(
+          tightBase.breakdown().maximumBatchWidth, tightBase.maximumContextTokens(), autoHeadroom);
+  ModelMemoryProfile tightAuto = disabled;
+  tightAuto.footprint.crossLookupTokens = autoTokens;
+  tightAuto.footprint.crossLookupBytes = splash::model::CrossLookupConfig::hostBytesFor(autoTokens);
+  const EngineMemoryPlanResult tightResult = evaluateEngineMemoryPlan(device(), tightAuto, tightLimit);
+  require(tightResult.plan.has_value(), "tight-RAM auto cross-lookup caused KvPoolDoesNotFit");
 }
 
 } // namespace

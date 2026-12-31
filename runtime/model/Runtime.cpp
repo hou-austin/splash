@@ -64,6 +64,10 @@ using metal::CommandTiming;
 using metal::MetalBackend;
 using metal::MetalBuffer;
 
+// The warmups' request ids start here, far above the server's, which numbers its requests from 1. Each warmup ends its
+// lanes, so all share the ids.
+constexpr uint64_t kWarmupId = std::numeric_limits<uint64_t>::max() - ExecutionLimits::maximumBatchWidth;
+
 // A lane's initial selection reads its logits from, and writes its token to, row `lane` of the decode arena.
 std::vector<uint32_t> laneRowsOf(uint32_t lanes) {
   std::vector<uint32_t> rows(lanes);
@@ -251,8 +255,6 @@ struct Runtime::Impl {
 
   // Where a lane's current lookup chain came from.
   enum class LookupSource : uint8_t { None, Local, Cross };
-  static constexpr uint64_t kWarmupRequestBase =
-      std::numeric_limits<uint64_t>::max() - ExecutionLimits::maximumBatchWidth;
 
   struct Request final {
     uint64_t id = 0;
@@ -645,7 +647,7 @@ struct Runtime::Impl {
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         crossLookupConfig(effectiveCrossLookup(value)),
-        globalLookup(crossLookupConfig.enabled() ? crossLookupConfig.totalTokens : 0U, crossLookupConfig.minimumMatch),
+        globalLookup(crossLookupConfig.enabled() ? crossLookupConfig.totalTokens : 0U),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(limitsWith(aneFfn)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
@@ -1405,62 +1407,30 @@ struct Runtime::Impl {
       throw std::logic_error("no selected token to commit");
     if (samplingPenalties(entry).active())
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
-    const bool crossIngest = crossLookupConfig.enabled() && entry.id < kWarmupRequestBase &&
+    const bool crossIngest = crossLookupConfig.enabled() && entry.id < kWarmupId &&
                              entry.scoreTokens.empty() && entry.maxNewTokens >= 2;
-    const std::optional<Thinking> thinkingBefore = crossIngest && entry.thinking ? entry.thinking : std::nullopt;
-    const std::span<const uint32_t> readBefore = entry.tokens;
-    const std::optional<uint32_t> pendingBefore = entry.pendingToken;
-    commitThinking(entry.thinking, entry.flags, entry.constraint, readBefore, pendingBefore, tokens);
+    const uint32_t thinkingMask =
+        commitThinking(entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken, tokens);
     if (crossIngest) {
-      if (!thinkingBefore) {
-        globalLookup.append(entry.id, entry.cacheSalt, tokens, entry.globalIngestedAny);
-        entry.globalIngestedAny = true;
-      } else if (thinkingBefore->open && entry.thinking && entry.thinking->open) {
-        // Skip chain-of-thought prose in the shared ring so it does not evict shared code; local lookup still keeps it.
-        counters.crossLookupSkippedThinkingTokens += tokens.size();
-        entry.globalIngestedAny = false;
-      } else if (!thinkingBefore->open && (!entry.thinking || !entry.thinking->open)) {
+      if (!thinkingMask) {
         globalLookup.append(entry.id, entry.cacheSalt, tokens, entry.globalIngestedAny);
         entry.globalIngestedAny = true;
       } else {
-        // Split a step crossing a thinking boundary token-by-token so output never bridges across skipped prose.
-        std::optional<Thinking> probe = thinkingBefore;
-        const bool returns = (entry.flags & RequestThinkingReturns) != 0;
-        const bool header = (entry.flags & RequestThinkingHeader) != 0;
-        for (size_t at = 0; at < tokens.size(); ++at) {
-          const bool wasOpen = probe && probe->open;
-          const uint32_t endClose = probe ? probe->budget.end.back() : 0;
-          const uint32_t tok = tokens[at];
-          if (probe) {
-            ThinkingBudget &budget = probe->budget;
-            if (!probe->open && returns) {
-              probe->open = header ? tokensEndWith(readBefore, pendingBefore, tokens.first(at + 1), budget.start)
-                                   : tok == budget.start.back();
-            } else if (!probe->open && tok == budget.start[probe->startSelected]) {
-              probe->open = ++probe->startSelected == budget.start.size();
-            } else if (!probe->open) {
-              probe.reset();
-            } else if (tok == budget.end.back() || tok == budget.alsoEnds) {
-              if (returns) {
-                probe->open = false;
-                probe->endSelected = 0;
-              } else {
-                probe.reset();
-              }
-            } else if (budget.tokens) {
-              --budget.tokens;
-            } else if (tok == budget.end[probe->endSelected]) {
-              ++probe->endSelected;
-            }
-          }
-          const bool nowOpen = probe && probe->open;
-          if (nowOpen || (wasOpen && tok == endClose)) {
+        // Skip thinking-block tokens in the shared ring so prose does not crowd out shared continuations;
+        // local per-request lookup still indexes every token.
+        for (size_t at = 0; at < tokens.size();) {
+          if (at < 32 && (thinkingMask & (uint32_t{1} << at))) {
             ++counters.crossLookupSkippedThinkingTokens;
             entry.globalIngestedAny = false;
-          } else {
-            globalLookup.append(entry.id, entry.cacheSalt, {&tok, 1}, entry.globalIngestedAny);
-            entry.globalIngestedAny = true;
+            ++at;
+            continue;
           }
+          size_t end = at + 1;
+          while (end < tokens.size() && !(end < 32 && (thinkingMask & (uint32_t{1} << end))))
+            ++end;
+          globalLookup.append(entry.id, entry.cacheSalt, tokens.subspan(at, end - at), entry.globalIngestedAny);
+          entry.globalIngestedAny = true;
+          at = end;
         }
       }
     }
@@ -1484,7 +1454,7 @@ struct Runtime::Impl {
       index.append(std::span(entry.tokens).subspan(held, end - held));
     if (end == entry.tokens.size() && entry.pendingToken && index.tokens().size() == end)
       index.append({&*entry.pendingToken, 1});
-    if (crossLookupConfig.enabled() && entry.id < kWarmupRequestBase) {
+    if (crossLookupConfig.enabled() && entry.id < kWarmupId) {
       if (entry.globalIngested < end) {
         const auto start = static_cast<size_t>(entry.globalIngested);
         const auto count = static_cast<size_t>(end - entry.globalIngested);
@@ -2607,7 +2577,7 @@ struct Runtime::Impl {
     GlobalLookupIndex::CrossMatch crossMatch{};
     std::span<const uint32_t> crossChain{};
     std::vector<float> crossChances;
-    if (!sureLocal && crossLookupConfig.enabled() && entry.id < kWarmupRequestBase && maxChain > 0) {
+    if (!sureLocal && crossLookupConfig.enabled() && entry.id < kWarmupId && maxChain > 0) {
       const std::span<const uint32_t> allTokens = index.tokens();
       // Advance an armed continuation cursor in O(1) before falling back to hash probes.
       if (entry.crossCursorEnd && allTokens.size() > entry.crossCursorTokenCount &&
@@ -3046,14 +3016,14 @@ struct Runtime::Impl {
       if (!outcome.verified.empty()) {
         if (entry.lookupSource == LookupSource::Cross) {
           crossLookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
-          if (entry.id < kWarmupRequestBase) {
+          if (entry.id < kWarmupId) {
             ++counters.crossLookupCycles;
             counters.crossLookupProposedTokens += outcome.verified.size();
             counters.crossLookupAcceptedTokens += outcome.accepted;
           }
         } else {
           lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
-          if (entry.id < kWarmupRequestBase) {
+          if (entry.id < kWarmupId) {
             ++counters.localLookupCycles;
             counters.localLookupProposedTokens += outcome.verified.size();
             counters.localLookupAcceptedTokens += outcome.accepted;
@@ -3493,6 +3463,8 @@ void Runtime::finishRestore(uint64_t requestId, uint32_t restoredPrefixLength,
     }
   }
   entry.promptComplete = false;
+  entry.globalIngested =
+      std::max<uint64_t>(entry.globalIngested, impl_->globalIngestStart(entry.tokens.size(), restoredPrefixLength));
   if (!entry.replayingGeneration) {
     entry.finalTargetHidden.clear();
     entry.pendingToken.reset();
@@ -4162,13 +4134,12 @@ ModelMemoryAdmission Runtime::reserveSpilledReads(uint64_t requestId, SpilledRea
 }
 
 uint64_t Runtime::releaseIdleBuffer(bool keepLane) noexcept {
-  if (const uint64_t stateBytes = impl_->states.releaseOneIdle(keepLane))
-    return stateBytes;
-  // Under aggressive reclamation (keepLane == false), release the cross-session ring and hash tables
-  // to relieve host RAM pressure without misreporting host bytes as Metal state ledger bytes.
-  if (!keepLane && impl_->globalLookup.reclaimMemory())
+  return impl_->states.releaseOneIdle(keepLane);
+}
+
+void Runtime::releaseHostCaches() noexcept {
+  if (impl_->globalLookup.reclaimMemory())
     ++impl_->counters.crossLookupReclaimedCount;
-  return 0;
 }
 
 std::optional<std::string>
@@ -4223,10 +4194,6 @@ void Runtime::end(uint64_t requestId) {
 }
 
 namespace {
-
-// The warmups' request ids start here, far above the server's, which numbers its requests from 1. Each warmup ends its
-// lanes, so all share the ids.
-constexpr uint64_t kWarmupId = std::numeric_limits<uint64_t>::max() - ExecutionLimits::maximumBatchWidth;
 
 void requireLanesSucceeded(std::span<const ModelStepResult> results) {
   for (const ModelStepResult &result : results)
@@ -4740,7 +4707,7 @@ ModelTelemetry Runtime::telemetry() const noexcept {
   result.embeddingCacheBytes = impl_->embeddingCacheBytes;
   result.verifyBudget = impl_->verifyBudget.has_value();
   result.crossLookupEnabled = impl_->crossLookupConfig.enabled();
-  result.crossLookupTotalTokens = impl_->globalLookup.totalTokens();
+  result.crossLookupCapacityTokens = impl_->globalLookup.capacity();
   result.crossLookupRingTokens = impl_->globalLookup.liveTokens();
   result.crossLookupHostBytes = impl_->globalLookup.approximateHostBytes();
   for (uint32_t lanes = 1; impl_->stepCosts && lanes <= impl_->geometry.target.lanes; ++lanes)

@@ -798,7 +798,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     w.field("verify_rows", executorTelemetry.verifyBudget ? "auto" : "all");
     if (executorTelemetry.crossLookupEnabled) {
       w.object("cross_lookup", [&] {
-        w.field("total_tokens", executorTelemetry.crossLookupTotalTokens)
+        w.field("capacity_tokens", executorTelemetry.crossLookupCapacityTokens)
             .field("ring_tokens", executorTelemetry.crossLookupRingTokens)
             .field("host_bytes", executorTelemetry.crossLookupHostBytes)
             .field("reclaimed", executorTelemetry.crossLookupReclaimedCount)

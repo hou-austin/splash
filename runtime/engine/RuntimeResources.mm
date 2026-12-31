@@ -37,41 +37,13 @@ uint8_t hexNibble(char value) {
 
 uint64_t mebibytes(uint64_t bytes) noexcept { return bytes / kMiB; }
 
-model::CrossLookupConfig resolvedCrossLookup(const RuntimeResourcesConfig &config, uint32_t lanes,
-                                             uint32_t requestedContextTokens, const kv::Layout &kvLayout,
-                                             uint64_t laneStateBytes, uint64_t dynamicHeadroomBytes) noexcept {
-  model::CrossLookupConfig resolved = config.crossLookup;
-  if (config.verifyRows == model::VerifyRows::All || resolved.mode == model::CrossLookupConfig::Mode::Off) {
-    resolved.mode = model::CrossLookupConfig::Mode::Off;
-    resolved.totalTokens = 0;
-    return resolved;
-  }
-  const uint64_t contextWindow = config.model.capabilities.maximumContextTokens;
-  const uint64_t effectiveContext =
-      requestedContextTokens ? std::min<uint64_t>(requestedContextTokens, contextWindow) : contextWindow;
-  const uint32_t floorBlocks = kvWindowFloorBlocks(kvLayout, 0);
-  const uint64_t kvRoom = saturatingSubtract(dynamicHeadroomBytes, laneStateBytes);
-  const uint64_t plannedKvPages = kvPagesWithin(kvLayout, kvRoom, floorBlocks, 1);
-  const uint64_t plannedKvTokens = uint64_t{kv::kPageTokens} * kvPageBlocks(kvLayout, plannedKvPages, floorBlocks);
-  const uint64_t plannedContext = std::min(effectiveContext, plannedKvTokens);
-  const uint32_t tokens = resolved.resolveTokens(lanes, plannedContext, dynamicHeadroomBytes);
-  if (!tokens) {
-    resolved.mode = model::CrossLookupConfig::Mode::Off;
-    resolved.totalTokens = 0;
-    return resolved;
-  }
-  resolved.mode = model::CrossLookupConfig::Mode::Tokens;
-  resolved.totalTokens = tokens;
-  return resolved;
-}
-
 // Bump on a change to the files, copies, labels or block identities, or a kernel fix of wrong values, not of rounding.
 constexpr uint32_t kPersistentCacheFormat = 6;
 constexpr auto kProbation = supervision::kProbation;
 
 RuntimeResourcesError planRefusal(const StreamedMemoryResult &result, uint64_t configuredLimitBytes,
                                   uint64_t hardBudgetBytes, const model::StreamableWeights &streamable,
-                                  const model::ModelDescriptor &model, uint32_t lanes) {
+                                  const model::ModelDescriptor &model, uint32_t lanes, bool explicitCrossLookup) {
   std::string floors = "model weights and their arenas" +
                        (lanes > model::ExecutionLimits::defaultLanes
                             ? " of " + std::to_string(lanes) + " lanes (--max-concurrent-requests; fewer take less)"
@@ -81,6 +53,8 @@ RuntimeResourcesError planRefusal(const StreamedMemoryResult &result, uint64_t c
     floors += ", the vision tower (--language-only leaves it out)";
   if (streamable.expertBytes || streamable.tableBytes)
     floors += ", the streamed stores at their smallest or at the size --expert-memory or --ple-memory sets";
+  if (explicitCrossLookup)
+    floors += ", the cross-session lookup index (--cross-lookup off leaves it out)";
   if (model.capabilities.sparseKv)
     floors += ", the floors of KV on the SSD cache";
   return RuntimeResourcesError(RuntimeResourceStage::MemoryPlanning,
@@ -505,11 +479,10 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(config.kvFormat), buildId_(config.buildId),
       cancelled_(config.cancelled), spillAlways_(config.kvSpillAlways), verifyRows_(config.verifyRows),
-      crossLookup_(resolvedCrossLookup(config, memoryPlan_.breakdown().maximumBatchWidth,
-                                       memoryPlan_.model().requestedContextTokens, cacheIdentity_.kvLayout,
-                                       memoryPlan_.breakdown().laneStateBytes,
-                                       memoryPlan_.breakdown().dynamicBudgetBytes +
-                                           memoryPlan_.breakdown().crossLookupBytes)) {
+      crossLookup_(memoryPlan_.breakdown().crossLookupTokens
+                       ? model::CrossLookupConfig{.mode = model::CrossLookupConfig::Mode::Tokens,
+                                                  .totalTokens = memoryPlan_.breakdown().crossLookupTokens}
+                       : model::CrossLookupConfig{.mode = model::CrossLookupConfig::Mode::Off}) {
   const EngineMemoryBreakdown &budget = memoryPlan_.breakdown();
   const KvSpillPlan &spill = budget.kvSpill;
   const kv::Layout &kvLayout = cacheIdentity_.kvLayout;
@@ -654,10 +627,12 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
       parts.kv = capabilities.sparseKv && kvLayout.spillable();
       inputs.spillArenaBytes[experts][table] = arenas();
     }
-  const uint64_t baseHeadroom = saturatingSubtract(hardBudgetBytes, inputs.fixedBytes + inputs.arenaBytes[0][0]);
-  inputs.fixedBytes +=
-      resolvedCrossLookup(config, lanes, requestedContextTokens, kvLayout, states.laneBytes(), baseHeadroom)
-          .hostBytes();
+  if (config.verifyRows != model::VerifyRows::All &&
+      config.crossLookup.mode == model::CrossLookupConfig::Mode::Tokens) {
+    const uint32_t tokens =
+        config.crossLookup.resolveTokens(lanes, capabilities.maximumContextTokens, hardBudgetBytes);
+    inputs.fixedBytes += model::CrossLookupConfig::hostBytesFor(tokens);
+  }
   return inputs;
 }
 
@@ -771,15 +746,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     footprint.aneFfnBytes = aneFfnBytes;
     footprint.cachedStatesBytes = stores.cachedStatesBytes;
     footprint.restoreStateBytes = stateBytes;
-    const uint64_t baseFixed =
-        ModelMemoryProfile{config.model.name, config.model.capabilities.maximumContextTokens, kvLayout, footprint,
-                           config.stateFormat}
-            .fixedRuntimeBytes();
-    const uint64_t dynamicHeadroom = saturatingSubtract(in.hardBudgetBytes, baseFixed);
-    footprint.crossLookupBytes =
-        resolvedCrossLookup(config, in.lanes, requestedContextTokens, kvLayout,
-                            footprint.runtime.laneStatePlannedAllocatedBytes, dynamicHeadroom)
-            .hostBytes();
+    const bool crossAllowed = config.verifyRows != model::VerifyRows::All;
+    if (crossAllowed && config.crossLookup.mode == model::CrossLookupConfig::Mode::Tokens) {
+      footprint.crossLookupTokens = config.crossLookup.resolveTokens(in.lanes, 0, 0);
+      footprint.crossLookupBytes = model::CrossLookupConfig::hostBytesFor(footprint.crossLookupTokens);
+    }
     // A lane's command writes a group where experts stream. The profile takes --max-context, not a relaunch's.
     ModelMemoryProfile modelProfile{
         config.model.name, config.model.capabilities.maximumContextTokens, kvLayout, footprint, config.stateFormat,
@@ -795,6 +766,42 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           joined.plan->maximumContextTokens() >= std::min(asked, result.plan->maximumContextTokens()) &&
           joined.plan->runsAsMany(*result.plan))
         result = std::move(joined);
+    // Automatic cross-session lookup takes only surplus dynamic headroom so it never shrinks context or concurrency.
+    if (result.plan && streamed.plan && crossAllowed &&
+        config.crossLookup.mode == model::CrossLookupConfig::Mode::Auto) {
+      const EngineMemoryPlan &base = *result.plan;
+      const EngineMemoryBreakdown &baseBudget = base.breakdown();
+      uint64_t requiredDynamic = baseBudget.minimumDynamicBytes;
+      if (requestedContextTokens && !baseBudget.kvSpill.enabled) {
+        const uint64_t askedContext = std::min<uint64_t>(requestedContextTokens, base.maximumContextTokens());
+        const uint64_t askedKv = kvPagesCost(kvLayout, kv::pagesOf(askedContext), kvWindowFloorBlocks(kvLayout, 0));
+        requiredDynamic =
+            std::max(requiredDynamic, baseBudget.laneStateBytes + baseBudget.cachedStatesBytes + askedKv);
+      }
+      const uint64_t surplus = saturatingSubtract(baseBudget.dynamicBudgetBytes, requiredDynamic);
+      const uint64_t maxAutoHeadroom =
+          surplus <= std::numeric_limits<uint64_t>::max() / model::CrossLookupConfig::kAutoHeadroomPart
+              ? surplus * model::CrossLookupConfig::kAutoHeadroomPart
+              : std::numeric_limits<uint64_t>::max();
+      const uint64_t autoHeadroom = std::min(baseBudget.dynamicBudgetBytes, maxAutoHeadroom);
+      const uint64_t plannedContext = requestedContextTokens
+                                          ? std::min<uint64_t>(requestedContextTokens, base.maximumContextTokens())
+                                          : base.maximumContextTokens();
+      for (uint32_t candidate = config.crossLookup.resolveTokens(in.lanes, plannedContext, autoHeadroom);
+           candidate >= model::CrossLookupConfig::kMinimumTokens; candidate >>= 1) {
+        ModelMemoryProfile withCrossProfile = modelProfile;
+        withCrossProfile.footprint.crossLookupTokens = candidate;
+        withCrossProfile.footprint.crossLookupBytes = model::CrossLookupConfig::hostBytesFor(candidate);
+        if (EngineMemoryPlanResult withCross =
+                evaluateEngineMemoryPlan(device, withCrossProfile, config.maximumMemoryBytes);
+            withCross.plan &&
+            withCross.plan->maximumContextTokens() >= std::min(asked, base.maximumContextTokens()) &&
+            withCross.plan->runsAsMany(base)) {
+          result = std::move(withCross);
+          break;
+        }
+      }
+    }
     if (streamed.plan || !result.plan)
       return result;
     BudgetValidationStatus &status = result.status;
@@ -893,7 +900,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     const StreamedMemoryResult planned = planStores(stateStagingBytes);
     if (!planned.plan)
       throw planRefusal(planned, config.maximumMemoryBytes, inputs.hardBudgetBytes, files.weights, config.model,
-                        config.lanes);
+                        config.lanes,
+                        config.verifyRows != model::VerifyRows::All &&
+                            config.crossLookup.mode == model::CrossLookupConfig::Mode::Tokens);
     stores = *planned.plan;
     weights = weightsBeside(stores, files.weights);
     // Before the load only where the plan is final: stores round to whole slots, and spilled KV waits for its files.
@@ -963,14 +972,6 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
   reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
   EngineMemoryPlan memoryPlan = requirePlan();
-  if (const model::CrossLookupConfig cross = resolvedCrossLookup(
-          config, config.lanes, requestedContextTokens, kvLayout, memoryPlan.breakdown().laneStateBytes,
-          memoryPlan.breakdown().dynamicBudgetBytes + memoryPlan.breakdown().crossLookupBytes);
-      cross.enabled()) {
-    const char *modeLabel = config.crossLookup.mode == model::CrossLookupConfig::Mode::Auto ? "auto" : "tokens";
-    logLine("Cross-session lookup: ", cross.totalTokens, " tokens (", std::fixed, std::setprecision(1),
-            static_cast<double>(cross.hostBytes()) / static_cast<double>(kMiB), " MiB max, ", modeLabel, ").");
-  }
 
   RuntimeCacheIdentity cacheIdentity;
   try {
@@ -1036,6 +1037,16 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         logLine("--kv-spill always ignored: ", config.model.name, " keeps its KV in memory, ", spillOff, ".");
       if (config.sparseKvMemory)
         logLine("--sparse-kv-memory ignored: ", config.model.name, " keeps its KV in memory, ", spillOff, ".");
+    }
+    if (config.verifyRows == model::VerifyRows::All &&
+        config.crossLookup.mode == model::CrossLookupConfig::Mode::Tokens)
+      logLine("--cross-lookup ignored: --verify-rows all disables cross-session lookup.");
+    if (budget.crossLookupTokens) {
+      const std::string flag = config.crossLookup.mode == model::CrossLookupConfig::Mode::Auto
+                                   ? "(--cross-lookup auto)"
+                                   : "(--cross-lookup " + std::to_string(config.crossLookup.totalTokens) + ")";
+      logLine("Cross-session lookup: ", budget.crossLookupTokens, " tokens in ", std::fixed, std::setprecision(1),
+              static_cast<double>(budget.crossLookupBytes) / static_cast<double>(kMiB), " MiB max ", flag, ".");
     }
 
     if (disk.offReason.empty())

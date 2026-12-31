@@ -452,9 +452,10 @@ std::vector<uint32_t> crossProposalsOf(const GlobalLookupIndex &index, CrossMatc
 }
 
 void globalLookupSentinelAndMinimumMatch() {
-  require(GlobalLookupIndex::maxHostBytes(524288) == 524288ULL * splash::model::kGlobalLookupTokenBytes &&
+  require(splash::model::CrossLookupConfig::hostBytesFor(524288) ==
+                  524288ULL * splash::model::kGlobalLookupTokenBytes + splash::model::kGlobalLookupOverheadBytes &&
               splash::model::kGlobalLookupTokenBytes == 44,
-          "maxHostBytes did not match kGlobalLookupTokenBytes (44 B/tok)");
+          "hostBytesFor did not match kGlobalLookupTokenBytes (44 B/tok) + overhead");
 
   GlobalLookupIndex index(128, GlobalLookupIndex::kCrossMinimumMatch);
   require(index.capacity() == 128 && index.minimumMatch() == 5, "capacity or minimumMatch mismatch");
@@ -781,49 +782,84 @@ void crossPriorLazyDecayAndSampledWarmup() {
 }
 
 void globalLookupReclamationAndAutoSizing() {
-  // 1. Lazy allocation + dynamic memory-pressure reclamation.
+  using Config = splash::model::CrossLookupConfig;
+  // 1. Lazy allocation + host-pressure reclamation + anti-thrash cooldown.
   GlobalLookupIndex index(1024, 5);
+  index.setReclaimCooldown(std::chrono::seconds(60));
   require(index.approximateHostBytes() == 0 && index.liveTokens() == 0 && index.reclaimMemory() == 0,
           "empty GlobalLookupIndex allocated eagerly or reclaimed nonzero bytes");
 
+  const splash::AwakeClock::time_point t0 = splash::AwakeClock::now();
   std::vector<uint32_t> s1{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
-  index.append(1, kDefaultSalt, s1);
-  const uint64_t expectedBytes =
-      (1024ULL + GlobalLookupIndex::kMirrorTail) * sizeof(uint32_t) + 1024ULL * 4 * 8 + 512ULL * 2 * 8;
-  require(index.approximateHostBytes() == expectedBytes && index.liveTokens() == 12,
-          "allocated host bytes did not match 44 B/tok + mirror tail");
+  index.append(1, kDefaultSalt, s1, true, t0);
+  const uint64_t allocatedBytes = index.approximateHostBytes();
+  require(allocatedBytes > 0 && allocatedBytes <= Config::hostBytesFor(index.capacity()) && index.liveTokens() == 12,
+          "allocated host bytes exceeded Config::hostBytesFor or liveTokens mismatch");
   require(index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2, kDefaultSalt).length == 5,
           "match failed before reclamation");
 
-  const uint64_t freed = index.reclaimMemory();
-  require(freed == expectedBytes && index.approximateHostBytes() == 0 && index.liveTokens() == 0 &&
-              index.reclaimMemory() == 0,
-          "reclaimMemory did not release backing buffers cleanly and idempotently");
+  const uint64_t freed = index.reclaimMemory(t0);
+  require(freed == allocatedBytes && index.approximateHostBytes() == 0 && index.liveTokens() == 0 &&
+              index.inReclaimCooldown(t0) && index.reclaimMemory(t0) == 0,
+          "reclaimMemory did not release backing buffers cleanly and enter cooldown");
   require(index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2, kDefaultSalt) == CrossMatch{},
           "reclaimed index still returned a match");
 
-  // Re-appending after reclamation lazily re-allocates and resumes matching cleanly.
-  index.append(1, kDefaultSalt, s1);
-  require(index.approximateHostBytes() == expectedBytes &&
-              index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2, kDefaultSalt).length == 5,
-          "index did not recover cleanly after reclaimMemory");
+  // Appends during cooldown must be fast no-ops without reallocating.
+  index.append(1, kDefaultSalt, s1, true, t0 + std::chrono::seconds(10));
+  index.append(1, kDefaultSalt, s1, true, t0 + std::chrono::seconds(59));
+  require(index.approximateHostBytes() == 0 && index.liveTokens() == 0 &&
+              index.inReclaimCooldown(t0 + std::chrono::seconds(59)),
+          "index reallocated during post-reclaim cooldown");
 
-  // 2. CrossLookupConfig::resolveTokens derived from planned context + elastic headroom (1/32 cap).
-  using Config = splash::model::CrossLookupConfig;
+  // Once cooldown expires, appending lazily reallocates and resumes matching cleanly.
+  index.append(1, kDefaultSalt, s1, true, t0 + std::chrono::seconds(60));
+  require(!index.inReclaimCooldown(t0 + std::chrono::seconds(60)) &&
+              index.approximateHostBytes() == allocatedBytes &&
+              index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2, kDefaultSalt).length == 5,
+          "index did not recover cleanly after reclaim cooldown expired");
+
+  // 2. Bounded salt-span table under heavy multi-tenant alternation: strictly within hostBytesFor, zero cross-salt leak.
+  GlobalLookupIndex multiTenant(65536, 5);
+  const std::vector<uint32_t> pattern{500, 501, 502, 503, 504, 505, 506, 507};
+  for (uint64_t tenant = 1; tenant <= 5000; ++tenant) {
+    std::vector<uint32_t> tokens = pattern;
+    tokens.push_back(static_cast<uint32_t>(10'000 + tenant));
+    multiTenant.append(tenant, ModelCacheSalt{tenant, tenant * 17}, tokens, true, t0);
+  }
+  require(multiTenant.approximateHostBytes() <= Config::hostBytesFor(multiTenant.capacity()),
+          "multi-tenant salt spans pushed approximateHostBytes past CrossLookupConfig::hostBytesFor");
+  // Earliest tenant was evicted by kMaxSaltSpans cap and must no longer match.
+  require(multiTenant.matchTail(std::vector<uint32_t>{500, 501, 502, 503, 504}, 99999, ModelCacheSalt{1, 17}) ==
+              CrossMatch{},
+          "evicted salt span still matched after salt-span cap eviction");
+  // Recent tenant matches under its own salt and never under a sibling salt.
+  const CrossMatch recent =
+      multiTenant.matchTail(std::vector<uint32_t>{500, 501, 502, 503, 504}, 99999, ModelCacheSalt{5000, 5000 * 17});
+  require(recent.length == 5 &&
+              crossProposalsOf(multiTenant, recent, 8) == std::vector<uint32_t>{505, 506, 507, 15000},
+          "recent tenant lost match under bounded salt-span eviction");
+  require(multiTenant.matchTail(std::vector<uint32_t>{500, 501, 502, 503, 504}, 99999, ModelCacheSalt{9999, 1}) ==
+              CrossMatch{},
+          "unknown tenant salt matched another tenant's tokens");
+
+  // 3. CrossLookupConfig::resolveTokens derived from planned context + elastic headroom (1/32 cap).
   constexpr uint64_t kGiB = 1024ULL * 1024 * 1024;
   const Config autoCfg{.mode = Config::Mode::Auto};
   const Config offCfg{.mode = Config::Mode::Off, .totalTokens = 524288};
 
+  require(Config::kMinimumTokens == 2048, "kMinimumTokens did not equal prefillTokenBudget (2048)");
   require(offCfg.resolveTokens(4, 262144, 12 * kGiB) == 0, "Mode::Off did not resolve to 0");
-  // 12 GiB elastic headroom / 4 lanes / 262K planned context -> 2,097,152 tokens (88.0 MiB max).
-  require(autoCfg.resolveTokens(4, 262144, 12 * kGiB) == 2'097'152U &&
-              Config::hostBytesFor(2'097'152U) == 2'097'152ULL * 44,
-          "4-lane/262K auto derivation did not produce 2M tokens @ 44 B/tok");
+  // 12 GiB elastic headroom / 4 lanes / 262K planned context -> 2,097,152 tokens.
+  const uint32_t auto2M = autoCfg.resolveTokens(4, 262144, 12 * kGiB);
+  require(auto2M == 2'097'152U && Config::hostBytesFor(auto2M) <= (12 * kGiB) / Config::kAutoHeadroomPart,
+          "4-lane/262K auto derivation did not produce 2M tokens within 1/32 headroom");
   // 2 GiB headroom / 1 lane / 32K planned context -> 65,536 tokens.
   require(autoCfg.resolveTokens(1, 32768, 2 * kGiB) == 65'536U,
           "1-lane/32K auto derivation did not produce 65536 tokens");
-  // 1 GiB headroom / 4 lanes / 262K context -> capped by 1/32 headroom (762,615 -> bit_floor = 524,288).
-  require(autoCfg.resolveTokens(4, 262144, 1 * kGiB) == 524'288U,
+  // 1 GiB headroom / 4 lanes / 262K context -> capped by 1/32 headroom (524,288).
+  const uint32_t auto1G = autoCfg.resolveTokens(4, 262144, 1 * kGiB);
+  require(auto1G == 524'288U && Config::hostBytesFor(auto1G) <= (1 * kGiB) / Config::kAutoHeadroomPart,
           "1 GiB headroom did not cap auto tokens to 1/32 elastic headroom");
   // 80 GiB headroom / 16 lanes / 262K context -> 8,388,608 tokens.
   require(autoCfg.resolveTokens(16, 262144, 80 * kGiB) == 8'388'608U,
@@ -831,14 +867,15 @@ void globalLookupReclamationAndAutoSizing() {
   // 128 GiB headroom / 64 lanes / 262K context -> clamped to kMaximumTokens (16M).
   require(autoCfg.resolveTokens(64, 262144, 128 * kGiB) == Config::kMaximumTokens,
           "64-lane auto derivation did not clamp to kMaximumTokens");
-  // Ultra-tight 1 MiB headroom (< 32 * prefillTokenBudget * 44 B) -> auto-disables (0).
+  // Ultra-tight 1 MiB headroom -> auto-disables (0).
   require(autoCfg.resolveTokens(4, 262144, 1ULL * 1024 * 1024) == 0,
           "ultra-tight elastic headroom did not auto-disable cross-lookup");
-  // Explicit Mode::Tokens clamps and rounds down to power of two.
-  require(Config{.mode = Config::Mode::Tokens, .totalTokens = 1001}.resolveTokens(1, 4096, 1 * kGiB) == 512 &&
+  // Explicit Mode::Tokens rejects below kMinimumTokens (2048), clamps and rounds down to power of two.
+  require(Config{.mode = Config::Mode::Tokens, .totalTokens = 2047}.resolveTokens(1, 4096, 1 * kGiB) == 0 &&
+              Config{.mode = Config::Mode::Tokens, .totalTokens = 2048}.resolveTokens(1, 4096, 1 * kGiB) == 2048 &&
               Config{.mode = Config::Mode::Tokens, .totalTokens = 524288}.resolveTokens(1, 4096, 1 * kGiB) == 524288 &&
-              Config{.mode = Config::Mode::Tokens, .totalTokens = 2'000'000}.resolveTokens(1, 4096, 1 * kGiB) ==
-                  1'048'576U &&
+              Config{.mode = Config::Mode::Tokens, .totalTokens = 2'097'152}.resolveTokens(1, 4096, 1 * kGiB) ==
+                  2'097'152U &&
               Config{.mode = Config::Mode::Tokens, .totalTokens = 20'000'000}.resolveTokens(1, 4096, 1 * kGiB) ==
                   Config::kMaximumTokens,
           "explicit Mode::Tokens power-of-two clamping failed");

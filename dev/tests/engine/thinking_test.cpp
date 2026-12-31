@@ -447,6 +447,45 @@ void headersMatchTheirSpec() {
   std::cout << "thinking_headers_match_their_spec=PASS states=" << checked << "\n";
 }
 
+void commitMaskMarksThinkingAndBoundaries() {
+  // 1. Open block closing on end token: prose and closing token are masked; subsequent output is clear.
+  {
+    const ThinkingBudget budget{10, {kClose}, kAlso, {}};
+    std::optional<Thinking> t = splash::model::startThinking(&budget, 0, std::array{kOther});
+    const std::array<uint32_t, 5> step{kOther, kOther, kClose, kOther, kOther};
+    const uint32_t mask = splash::model::commitThinking(t, 0, ConstraintMode::None, {}, std::nullopt, step);
+    require(mask == 0b00111U && !t.has_value(), "close-on-end mask did not mark prose + close only");
+  }
+  // 2. Open block closing on alsoEnds: prose and alsoEnds token are masked; subsequent output is clear.
+  {
+    const ThinkingBudget budget{10, {kClose}, kAlso, {}};
+    std::optional<Thinking> t = splash::model::startThinking(&budget, 0, std::array{kOther});
+    const std::array<uint32_t, 4> step{kOther, kAlso, kOther, kOther};
+    const uint32_t mask = splash::model::commitThinking(t, 0, ConstraintMode::None, {}, std::nullopt, step);
+    require(mask == 0b0011U && !t.has_value(), "alsoEnds mask did not mark prose + alsoEnds only");
+  }
+  // 3. Mid-step open + close with RequestThinkingReturns.
+  {
+    const ThinkingBudget budget{10, {kClose}, kAlso, {kOpen}};
+    std::optional<Thinking> t =
+        splash::model::startThinking(&budget, RequestThinkingReturns, std::array{kOther});
+    const std::array<uint32_t, 5> step{kOther, kOpen, kOther, kClose, kOther};
+    const uint32_t mask =
+        splash::model::commitThinking(t, RequestThinkingReturns, ConstraintMode::None, {}, std::nullopt, step);
+    require(mask == 0b01110U && t.has_value() && !t->open, "mid-step open+close mask mismatch");
+  }
+  // 4. Mid-step close + reopen with RequestThinkingReturns.
+  {
+    const ThinkingBudget budget{10, {kClose}, kAlso, {kOpen}};
+    std::optional<Thinking> t =
+        splash::model::startThinking(&budget, RequestThinkingReturns, std::array{kOpen});
+    const std::array<uint32_t, 5> step{kOther, kClose, kOther, kOpen, kOther};
+    const uint32_t mask =
+        splash::model::commitThinking(t, RequestThinkingReturns, ConstraintMode::None, {}, std::nullopt, step);
+    require(mask == 0b11011U && t.has_value() && t->open, "mid-step close+reopen mask mismatch");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -455,6 +494,7 @@ int main() {
     opensAtWholeHeaders();
     spentExcludesTheRecipientAfterItsHeader();
     headersMatchTheirSpec();
+    commitMaskMarksThinkingAndBoundaries();
   } catch (const std::exception &error) {
     std::cerr << "thinking_test: FAIL: " << error.what() << '\n';
     return 1;

@@ -1,12 +1,16 @@
 #pragma once
 
 // Prompt lookup: what followed an earlier occurrence of a request's latest tokens is proposed beside the draft's.
+#include "AwakeClock.hpp"
 #include "model/Model.hpp"
 #include "ops/LaneRows.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -65,18 +69,21 @@ private:
 };
 
 // Engine-wide flat circular ring + multi-scale direct-mapped hash tables (4-way 5-gram + 2-way 12-gram)
-// for cross-session prompt lookup. Fixed 44 B/token host ceiling, lazy-allocated on first append.
+// for cross-session prompt lookup. Fixed 44 B/token + bounded overhead ceiling, lazy-allocated on first append.
 class GlobalLookupIndex final {
 public:
   // Reserved token value separating requests and non-contiguous spans; never matched or bridged across.
   static constexpr uint32_t kBoundarySentinel = std::numeric_limits<uint32_t>::max();
-  static constexpr uint32_t kDefaultTotalTokens = 524288;
   static constexpr uint32_t kCrossMinimumMatch = 5;
   static constexpr uint32_t kLongestMatch = LookupIndex::kLongestMatch;
   static constexpr uint32_t kWays5 = 4;
   static constexpr uint32_t kWays12 = 2;
   // Mirror tail at the end of `ring_` so proposals() returns a zero-copy contiguous span across wraparound.
   static constexpr uint32_t kMirrorTail = 64;
+  // Caps exact per-span salt attribution (~96 KiB) so alternating tenants cannot grow host RAM unboundedly.
+  static constexpr size_t kMaxSaltSpans = 4096;
+  // After host-pressure reclamation, hold off reallocation for 60 s to avoid per-step page-fault thrash.
+  static constexpr AwakeClock::duration kDefaultReclaimCooldown = std::chrono::seconds(60);
 
   struct CrossMatch final {
     // 0 without a match.
@@ -87,23 +94,22 @@ public:
     bool operator==(const CrossMatch &) const = default;
   };
 
-  explicit GlobalLookupIndex(uint32_t totalTokens = kDefaultTotalTokens,
-                             uint32_t minimumMatch = kCrossMinimumMatch);
-
-  [[nodiscard]] static constexpr uint64_t maxHostBytes(uint32_t totalTokens) noexcept {
-    return uint64_t{totalTokens} * kGlobalLookupTokenBytes;
-  }
+  explicit GlobalLookupIndex(uint32_t capacity = 0, uint32_t minimumMatch = kCrossMinimumMatch);
 
   // Appends tokens belonging to `requestId` under tenant `salt`. Emits `kBoundarySentinel` whenever
-  // `requestId` or `salt` changes or `contiguous` is false.
-  void append(uint64_t requestId, ModelCacheSalt salt, std::span<const uint32_t> tokens, bool contiguous = true);
-  void appendBoundary();
-  void clear() noexcept;
+  // `requestId` or `salt` changes or `contiguous` is false. No-op while in post-reclaim cooldown.
+  void append(uint64_t requestId, ModelCacheSalt salt, std::span<const uint32_t> tokens, bool contiguous = true,
+              AwakeClock::time_point now = AwakeClock::now());
 
-  // Approximate current allocated host RAM across ring + hash tables (0 before first append or after reclaim).
+  // Approximate current allocated host RAM across ring, hash tables and salt spans (0 before first append or after
+  // reclaim); always at most CrossLookupConfig::hostBytesFor(capacity()).
   [[nodiscard]] uint64_t approximateHostBytes() const noexcept;
-  // Releases ring and hash table backing memory under aggressive memory pressure; returns bytes freed (0 if empty).
-  uint64_t reclaimMemory() noexcept;
+  // Releases backing memory under host memory pressure and starts the anti-thrash cooldown; returns bytes freed.
+  uint64_t reclaimMemory(AwakeClock::time_point now = AwakeClock::now()) noexcept;
+  void setReclaimCooldown(AwakeClock::duration cooldown) noexcept { reclaimCooldown_ = cooldown; }
+  [[nodiscard]] bool inReclaimCooldown(AwakeClock::time_point now = AwakeClock::now()) const noexcept {
+    return reclaimCooldownUntil_.has_value() && now < *reclaimCooldownUntil_;
+  }
 
   // Read-only O(1) multi-scale probe (12-gram then 5-gram) scoped to `salt`, skipping positions owned by
   // `excludeRequestId` (pass 0 to allow any request). Requires at least `minimumMatch_` matching tokens.
@@ -118,11 +124,11 @@ public:
   [[nodiscard]] std::span<const uint32_t> proposals(CrossMatch match, uint32_t count) const noexcept;
 
   [[nodiscard]] uint32_t capacity() const noexcept { return cap_; }
-  [[nodiscard]] uint32_t totalTokens() const noexcept { return cap_; }
   [[nodiscard]] uint32_t minimumMatch() const noexcept { return minimumMatch_; }
   [[nodiscard]] uint64_t generation() const noexcept { return generation_; }
   [[nodiscard]] uint64_t liveTokens() const noexcept {
-    return ring_.empty() || head_ <= 1 ? 0 : std::min<uint64_t>(head_ - 1, cap_);
+    const uint64_t oldest = oldestLivePos();
+    return ring_.empty() || head_ <= oldest ? 0 : head_ - oldest;
   }
 
 private:
@@ -139,7 +145,14 @@ private:
     uint32_t startPos = 0;
     ModelCacheSalt salt{};
   };
+  static_assert(sizeof(SaltSpan) == 24);
+  static_assert(kMirrorTail * sizeof(uint32_t) + kMaxSaltSpans * sizeof(SaltSpan) == kGlobalLookupOverheadBytes,
+                "kGlobalLookupOverheadBytes must equal the exact mirror tail and salt-span cap footprint");
 
+  [[nodiscard]] uint64_t oldestLivePos() const noexcept {
+    const uint64_t ringOldest = head_ > cap_ ? head_ - cap_ : 1;
+    return std::max<uint64_t>(minLivePos_, ringOldest);
+  }
   void ensureAllocated();
   void resetContents() noexcept;
   void pruneSaltSpans() noexcept;
@@ -155,22 +168,24 @@ private:
   uint32_t cap_ = 0;
   uint32_t mask_ = 0;
   uint32_t mirror_ = 0;
-  uint32_t buckets5_ = 0;
-  uint32_t mask5_ = 0;
   uint32_t buckets12_ = 0;
   uint32_t mask12_ = 0;
   uint32_t minimumMatch_ = kCrossMinimumMatch;
   std::vector<uint32_t> ring_;
   std::vector<Slot> table5_;
   std::vector<Slot> table12_;
-  std::vector<SaltSpan> saltSpans_;
+  std::deque<SaltSpan> saltSpans_;
   // 0 is reserved for empty slots; live positions start at 1.
   uint64_t head_ = 1;
+  // Monotonic liveness floor advanced if evicted salt spans expire positions before ring wraparound.
+  uint32_t minLivePos_ = 1;
   // Bumped on reclaim/rebase so per-lane continuation cursors invalidate in O(1).
   uint64_t generation_ = 1;
   uint32_t runLength_ = 0;
   uint64_t lastRequestId_ = 0;
   ModelCacheSalt lastSalt_{};
+  AwakeClock::duration reclaimCooldown_ = kDefaultReclaimCooldown;
+  std::optional<AwakeClock::time_point> reclaimCooldownUntil_;
 };
 
 // How a lookup token compares with the draft's candidates at its depth.

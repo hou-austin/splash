@@ -85,7 +85,8 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
             << " exceed planned bytes " << budget.streamedTableBytes;
     return fail(MemoryAuditError::CategoryExceedsPlan, message.str(), actual);
   }
-  const uint64_t metalBudget = saturatingSubtract(budget.hardBudgetBytes, actual.streamedTableBytes);
+  const uint64_t metalBudget =
+      saturatingSubtract(budget.hardBudgetBytes, actual.streamedTableBytes + budget.crossLookupBytes);
   const uint64_t dynamic = actual.stateAllocatedBytes + actual.kvAllocatedBytes + actual.spilledKvHotBytes +
                            actual.spilledKvStagingBytes + actual.spilledKvTableBytes;
   // State and KV may take the held-back bytes the expert store has not grown into.

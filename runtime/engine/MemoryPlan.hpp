@@ -90,7 +90,8 @@ struct ModelMemoryFootprint {
   // Room for cached states beside one request's K/V, only in a plan that streams.
   uint64_t cachedStatesBytes = 0;
   uint64_t restoreStateBytes = 0;
-  // Upper-bound host memory for the 2-epoch cross-session lookup index; zero when disabled.
+  // Resolved cross-session lookup ring capacity in tokens and its upper-bound host memory; zero when disabled.
+  uint32_t crossLookupTokens = 0;
   uint64_t crossLookupBytes = 0;
 };
 

@@ -38,10 +38,12 @@ MAX_CONTENDED_PREFILL_ROWS = 2048
 MAX_CONTEXT_TOKENS = 1048576
 # The suffixes of a --max-context: K is 1024 tokens, M a million.
 _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
-# In tokens; both must equal the engine's own values.
+# Power-of-two suffixes for --cross-lookup so 2M and 16M land on exact ring capacities.
+_CROSS_LOOKUP_UNITS = {"K": 1024, "M": 1024**2}
+# In tokens; must equal the engine's own values.
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
-MIN_CROSS_LOOKUP_TOKENS = 2
+MIN_CROSS_LOOKUP_TOKENS = 2048
 MAX_CROSS_LOOKUP_TOKENS = 16 * 1024 * 1024
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
@@ -125,27 +127,27 @@ def parse_cache_history_spacing(value):
 
 
 def parse_cross_lookup(value):
-    """'auto' (None), 'off', or a token count with optional K/M suffix."""
+    """'auto' (None), 'off', or a token count with optional binary K/M suffix."""
     normalized = value.strip().upper()
     if normalized == "AUTO":
         return None
     if normalized == "OFF":
         return "off"
-    tokens = _token_count(normalized)
+    tokens = _token_count(normalized, _CROSS_LOOKUP_UNITS)
     if not MIN_CROSS_LOOKUP_TOKENS <= tokens <= MAX_CROSS_LOOKUP_TOKENS:
         raise argparse.ArgumentTypeError(
             f"use auto, off, or a token count from {MIN_CROSS_LOOKUP_TOKENS} "
             f"up to {MAX_CROSS_LOOKUP_TOKENS}, such as 512K or 2M "
-            "(K = 1024 tokens, M = 1000000 tokens)"
+            "(K = 1024 tokens, M = 1048576 tokens)"
         )
     return tokens
 
 
-def _token_count(text):
+def _token_count(text, units=_CONTEXT_UNITS):
     """0 for text that is no token count; `text` must be uppercase."""
     number, multiplier = text, 1
-    if text[-1:] in _CONTEXT_UNITS:
-        number, multiplier = text[:-1], _CONTEXT_UNITS[text[-1]]
+    if text[-1:] in units:
+        number, multiplier = text[:-1], units[text[-1]]
     try:
         return int(number) * multiplier
     except ValueError:
@@ -1347,7 +1349,8 @@ SERVE_OPTIONS = (
             default=None,
             metavar="TOKENS",
             help="cross-session prompt-lookup circular ring capacity, "
-            "e.g. 512K, 2M or 4M (K = 1024 tokens, M = 1000000 tokens), off to "
+            "e.g. 512K, 2M or 4M (K = 1024 tokens, M = 1048576 tokens; "
+            "non-powers of two round down to a power of two), off to "
             "disable, or auto to size from concurrency, planned context and "
             "elastic memory headroom (disabled under --verify-rows all; "
             "default: auto)",

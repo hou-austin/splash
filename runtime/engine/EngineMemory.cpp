@@ -1058,6 +1058,8 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
   const auto freed = [](uint64_t bytes) { return bytes ? FreeResult{FreeOutcome::Met, bytes} : FreeResult{}; };
   switch (victim.kind) {
   case VictimKind::Memory:
+    if (!keepLaneStart || query.need.hostRefused)
+      engine.model_.releaseHostCaches();
     return freed(engine.model_.releaseIdleBuffer(keepLaneStart));
   case VictimKind::Conversion: {
     // The pages whose copies already landed go at once; without any, the claim waits for the copies this starts.
