@@ -22,7 +22,10 @@ public:
 struct NativeArguments final {
   // Its model is as served for maxContext (model::servedFor); an empty cacheRoot stands for
   // ~/Library/Caches/Splash/prefix-cache.
-  RuntimeResourcesConfig resources{.cacheDisk = {.automatic = true}};
+  RuntimeResourcesConfig resources{
+      .cacheDisk = {.automatic = true},
+      .crossLookup = {.mode = model::CrossLookupConfig::Mode::Auto},
+  };
   // Zero for auto.
   uint32_t maxContext = 0;
   SchedulerConfig scheduling;

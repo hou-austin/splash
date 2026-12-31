@@ -236,6 +236,20 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
           isFirst("original", "auto") ? model::gguf::Float16Weights::Published : model::gguf::Float16Weights::Q8_0;
     } else if (option == "--verify-rows") {
       resources.verifyRows = isFirst("auto", "all") ? model::VerifyRows::Auto : model::VerifyRows::All;
+    } else if (option == "--cross-lookup") {
+      if (value == "auto") {
+        resources.crossLookup = {.mode = model::CrossLookupConfig::Mode::Auto};
+      } else if (value == "off") {
+        resources.crossLookup = {.mode = model::CrossLookupConfig::Mode::Off};
+      } else {
+        uint32_t tokens = 0;
+        if (!parsePositive(value, tokens) || tokens < model::CrossLookupConfig::kMinimumTokens ||
+            tokens > model::CrossLookupConfig::kMaximumTokens)
+          throw UsageError("--cross-lookup requires auto, off or an integer in [" +
+                           std::to_string(model::CrossLookupConfig::kMinimumTokens) + ", " +
+                           std::to_string(model::CrossLookupConfig::kMaximumTokens) + "]");
+        resources.crossLookup = {.mode = model::CrossLookupConfig::Mode::Tokens, .totalTokens = tokens};
+      }
     } else if (option == "--gpu-share") {
       if (!parsePositive(value, result.gpuSharePercent) || result.gpuSharePercent < kLeastGpuSharePercent ||
           result.gpuSharePercent > 100)
@@ -255,6 +269,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
   result.prefillCommandMilliseconds = !boundPrefill   ? kUnboundedPrefillCommand
                                       : prefillBound ? static_cast<double>(prefillBound)
                                                      : kDefaultPrefillCommandMilliseconds;
+  // Deterministic parity mode never shares state across concurrent requests.
+  if (resources.verifyRows == model::VerifyRows::All)
+    resources.crossLookup = {.mode = model::CrossLookupConfig::Mode::Off};
   if (aneFfnMinimumRows && !aneFfnShare)
     throw UsageError("--ane-ffn-minimum-rows requires --ane-ffn-share");
   if (aneFfnShare && !resources.aneFfn.enabled)

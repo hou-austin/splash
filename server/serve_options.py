@@ -41,6 +41,8 @@ _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 # In tokens; both must equal the engine's own values.
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
+MIN_CROSS_LOOKUP_TOKENS = 2
+MAX_CROSS_LOOKUP_TOKENS = 16 * 1024 * 1024
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
 # Each request has a thread from the start, and a Mac of 16 GB gives a process 4,096.
@@ -118,6 +120,23 @@ def parse_cache_history_spacing(value):
         raise argparse.ArgumentTypeError(
             f"must be a token count from 4K up to {MAX_CONTEXT_TOKENS}, "
             "such as 8K or 16K (K = 1024 tokens)"
+        )
+    return tokens
+
+
+def parse_cross_lookup(value):
+    """'auto' (None), 'off', or a token count with optional K/M suffix."""
+    normalized = value.strip().upper()
+    if normalized == "AUTO":
+        return None
+    if normalized == "OFF":
+        return "off"
+    tokens = _token_count(normalized)
+    if not MIN_CROSS_LOOKUP_TOKENS <= tokens <= MAX_CROSS_LOOKUP_TOKENS:
+        raise argparse.ArgumentTypeError(
+            f"use auto, off, or a token count from {MIN_CROSS_LOOKUP_TOKENS} "
+            f"up to {MAX_CROSS_LOOKUP_TOKENS}, such as 512K or 2M "
+            "(K = 1024 tokens, M = 1000000 tokens)"
         )
     return tokens
 
@@ -1319,6 +1338,21 @@ SERVE_OPTIONS = (
             "which is faster but lets those outputs differ from run to run)",
         ),
         engine=EngineArgument("--verify-rows"),
+    ),
+    ServeOption(
+        "--cross-lookup",
+        "requests",
+        dict(
+            type=parse_cross_lookup,
+            default=None,
+            metavar="TOKENS",
+            help="cross-session prompt-lookup index capacity across two epochs, "
+            "e.g. 512K, 2M or 4M (K = 1024 tokens, M = 1000000 tokens), off to "
+            "disable, or auto to size from concurrency, context and memory "
+            "(up to 2%% of --max-memory, disabled under --verify-rows all; "
+            "default: auto)",
+        ),
+        engine=EngineArgument("--cross-lookup"),
     ),
     ServeOption(
         "--allow-idle-sleep",

@@ -195,6 +195,18 @@ OPTIONS = {
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
     ),
+    "--cross-lookup": values(
+        "--cross-lookup",
+        {
+            "auto": None,
+            "AUTO": None,
+            "off": "off",
+            "OFF": "off",
+            "512K": 524288,
+            "2M": 2000000,
+        },
+        ("0", "1", "-1", "on", "17M", "1.5M", "bad", ""),
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {

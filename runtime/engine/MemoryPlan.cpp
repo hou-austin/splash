@@ -127,6 +127,8 @@ void writeModel(json::Writer &w, const ModelMemoryProfile &model) {
           .field("streamed_table_bytes", footprint.streamedTableBytes)
           .field("ane_ffn_bytes", footprint.aneFfnBytes)
           .field("state_staging_bytes", footprint.stateStagingBytes);
+      if (footprint.crossLookupBytes)
+        w.field("cross_lookup_bytes", footprint.crossLookupBytes);
     });
   });
 }
@@ -152,6 +154,8 @@ void eachRuntimePart(const EngineMemoryBreakdown &budget, const auto &part) {
   part("ane_ffn_bytes", "Neural Engine split", budget.aneFfnBytes);
   part("state_staging_bytes", "SSD cache state staging", budget.stateStagingBytes);
   part("host_held_back_bytes", "expert store above its floor at the start", budget.hostHeldBackBytes);
+  if (budget.crossLookupBytes)
+    part("cross_lookup_bytes", "cross-session lookup index", budget.crossLookupBytes);
   part("fixed_runtime_bytes", "fixed runtime", budget.fixedRuntimeBytes);
   part("dynamic_budget_bytes", "elastic state/KV budget", budget.dynamicBudgetBytes);
   part("cached_states_bytes", "of it, cached states beside the KV", budget.cachedStatesBytes);
@@ -304,7 +308,7 @@ uint64_t ModelMemoryProfile::fixedRuntimeBytes() const {
            footprint.runtime.sharedDecodePlannedAllocatedBytes,
            model::kPipelineReserveBytes, model::kRuntimeOverheadReserveBytes,
            footprint.streamedTableBytes, footprint.aneFfnBytes, footprint.stateStagingBytes,
-           footprint.hostHeldBackBytes}) {
+           footprint.hostHeldBackBytes, footprint.crossLookupBytes}) {
     if (!checkedAdd(result, value, result)) {
       throw std::overflow_error("fixed runtime cost overflow");
     }

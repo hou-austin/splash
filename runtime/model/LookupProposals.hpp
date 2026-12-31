@@ -1,10 +1,12 @@
 #pragma once
 
 // Prompt lookup: what followed an earlier occurrence of a request's latest tokens is proposed beside the draft's.
+#include "model/Model.hpp"
 #include "ops/LaneRows.hpp"
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -60,6 +62,128 @@ private:
   std::vector<Edge> table_;
   size_t occupied_ = 0;
   Match match_;
+};
+
+// Engine-wide 2-epoch rotating compressed reversed-suffix trie for cross-session prompt lookup.
+// Bounded memory: each epoch holds at most `epochCap_` tokens; when `active_` fills, it rotates into `previous_`.
+class GlobalLookupIndex final {
+public:
+  // Reserved token value separating requests and non-contiguous spans; never matched or bridged across.
+  static constexpr uint32_t kBoundarySentinel = std::numeric_limits<uint32_t>::max();
+  static constexpr uint32_t kDefaultEpochTokens = 262144;
+  static constexpr uint32_t kDefaultTotalTokens = kDefaultEpochTokens * 2;
+  static constexpr uint32_t kCrossMinimumMatch = 5;
+  static constexpr uint32_t kLongestMatch = LookupIndex::kLongestMatch;
+
+  struct CrossMatch final {
+    // 0 without a match.
+    uint32_t length = 0;
+    // 0 = active_, 1 = previous_.
+    uint32_t epoch = 0;
+    // The index of the earlier occurrence's last token within its epoch.
+    uint32_t end = 0;
+
+    bool operator==(const CrossMatch &) const = default;
+  };
+
+  explicit GlobalLookupIndex(uint32_t totalTokens = kDefaultTotalTokens,
+                             uint32_t minimumMatch = kCrossMinimumMatch);
+
+  [[nodiscard]] static constexpr uint64_t maxHostBytes(uint32_t totalTokens) noexcept {
+    return uint64_t{totalTokens} * kLookupIndexTokenBytes;
+  }
+
+  // Appends tokens belonging to `requestId`. Emits `kBoundarySentinel` whenever `requestId` changes
+  // or `contiguous` is false. Rotates `active_` into `previous_` before exceeding `epochCap_`.
+  void append(uint64_t requestId, std::span<const uint32_t> tokens, bool contiguous = true);
+  void appendBoundary();
+  void clear() noexcept;
+
+  // Approximate current host RAM usage across active_ and previous_ epochs.
+  [[nodiscard]] uint64_t approximateHostBytes() const noexcept;
+  [[nodiscard]] uint64_t previousEpochBytes() const noexcept;
+  // Drops and frees the older previous_ epoch under memory pressure; returns bytes freed (0 if already empty).
+  uint64_t reclaimPreviousEpoch() noexcept;
+
+  // Read-only traversal over `active_` then `previous_`, skipping positions owned by `excludeRequestId`
+  // (pass 0 to allow any request). Requires at least `minimumMatch_` matching tokens.
+  [[nodiscard]] CrossMatch matchTail(std::span<const uint32_t> tail,
+                                     uint64_t excludeRequestId = 0) const noexcept;
+  // Up to `count` tokens that followed `match`, truncated before `kBoundarySentinel` or epoch end.
+  [[nodiscard]] std::span<const uint32_t> proposals(CrossMatch match, uint32_t count) const noexcept;
+
+  [[nodiscard]] uint32_t epochCap() const noexcept { return epochCap_; }
+  [[nodiscard]] uint32_t totalTokens() const noexcept { return epochCap_ * 2; }
+  [[nodiscard]] uint32_t minimumMatch() const noexcept { return minimumMatch_; }
+  [[nodiscard]] std::span<const uint32_t> activeTokens() const noexcept { return active_.tokens(); }
+  [[nodiscard]] std::span<const uint32_t> previousTokens() const noexcept { return previous_.tokens(); }
+
+private:
+  class Epoch final {
+  public:
+    static constexpr uint32_t kLeaf = uint32_t{1} << 31;
+    static constexpr uint32_t kNoPos = std::numeric_limits<uint32_t>::max();
+
+    Epoch() = default;
+
+    void reset() noexcept;
+    void appendSentinel();
+    void append(uint64_t requestId, std::span<const uint32_t> tokens);
+    [[nodiscard]] LookupIndex::Match matchTail(std::span<const uint32_t> tail, uint64_t excludeRequestId,
+                                               uint32_t minimumMatch) const noexcept;
+    [[nodiscard]] std::span<const uint32_t> proposals(uint32_t end, uint32_t count) const noexcept;
+    [[nodiscard]] bool hasContinuation(uint32_t end) const noexcept;
+    [[nodiscard]] uint64_t approximateHostBytes() const noexcept;
+    [[nodiscard]] std::span<const uint32_t> tokens() const noexcept { return tokens_; }
+    [[nodiscard]] uint64_t lastRequestId() const noexcept { return lastRequestId_; }
+    void setLastRequestId(uint64_t requestId) noexcept { lastRequestId_ = requestId; }
+
+  private:
+    struct Branch final {
+      uint32_t token = kBoundarySentinel;
+      uint32_t child = 0;
+    };
+    struct Node final {
+      uint32_t depth = 0;
+      uint32_t end = kNoPos;
+      // Latest occurrence in this subtree from a request other than ownerOf(end), or kNoPos.
+      uint32_t altEnd = kNoPos;
+      Branch first{};
+      Branch second{};
+    };
+    struct Edge final {
+      uint32_t parent = 0;
+      uint32_t child = 0;
+    };
+    struct Span final {
+      uint32_t startPos = 0;
+      uint64_t requestId = 0;
+    };
+
+    [[nodiscard]] uint32_t latest(uint32_t child) const noexcept {
+      return (child & kLeaf) ? (child ^ kLeaf) : nodes_[child].end;
+    }
+    [[nodiscard]] uint64_t ownerOf(uint32_t pos) const noexcept;
+    [[nodiscard]] uint32_t bestPosIn(uint32_t child, uint64_t excludeRequestId) const noexcept;
+    void updateNodeEnd(Node &node, uint32_t pos, uint64_t requestId) const noexcept;
+    [[nodiscard]] size_t locate(uint32_t parent, uint32_t pos) const noexcept;
+    [[nodiscard]] uint32_t locateTail(uint32_t parent, std::span<const uint32_t> tail) const noexcept;
+    void grow();
+    void extend(uint32_t pos, uint32_t posRun, uint64_t requestId);
+
+    std::vector<uint32_t> tokens_;
+    std::vector<Node> nodes_;
+    std::vector<Edge> table_;
+    std::vector<Span> spans_;
+    size_t occupied_ = 0;
+    uint32_t runLength_ = 0;
+    uint64_t lastRequestId_ = 0;
+  };
+
+  uint32_t epochCap_ = kDefaultEpochTokens;
+  uint32_t minimumMatch_ = kCrossMinimumMatch;
+  Epoch active_;
+  Epoch previous_;
 };
 
 // How a lookup token compares with the draft's candidates at its depth.
@@ -120,11 +244,52 @@ public:
         {1.000F, 0.990F, 0.981F, 0.998F},
         {1.000F, 0.993F, 0.986F, 0.999F}}},
   }};
+  // More conservative prior for cross-session matches: weaker at short lengths 3-7, converging at 16-64.
+  static constexpr Table kCrossPrior{{
+      {{{0.900F, 0.110F, 0.055F, 0.250F},
+        {0.910F, 0.160F, 0.100F, 0.320F},
+        {0.920F, 0.260F, 0.230F, 0.420F},
+        {0.925F, 0.320F, 0.300F, 0.480F},
+        {0.920F, 0.300F, 0.260F, 0.520F},
+        {0.930F, 0.350F, 0.310F, 0.580F}}},
+      {{{0.930F, 0.150F, 0.080F, 0.400F},
+        {0.940F, 0.220F, 0.140F, 0.480F},
+        {0.950F, 0.360F, 0.340F, 0.580F},
+        {0.950F, 0.440F, 0.430F, 0.640F},
+        {0.945F, 0.410F, 0.380F, 0.680F},
+        {0.950F, 0.460F, 0.430F, 0.740F}}},
+      {{{0.960F, 0.230F, 0.120F, 0.650F},
+        {0.968F, 0.320F, 0.220F, 0.720F},
+        {0.974F, 0.500F, 0.490F, 0.780F},
+        {0.974F, 0.610F, 0.620F, 0.820F},
+        {0.970F, 0.560F, 0.510F, 0.850F},
+        {0.975F, 0.610F, 0.570F, 0.890F}}},
+      {{{0.982F, 0.300F, 0.195F, 0.820F},
+        {0.986F, 0.410F, 0.335F, 0.860F},
+        {0.989F, 0.620F, 0.665F, 0.900F},
+        {0.989F, 0.740F, 0.800F, 0.920F},
+        {0.987F, 0.675F, 0.675F, 0.935F},
+        {0.989F, 0.730F, 0.730F, 0.955F}}},
+      {{{0.994F, 0.630F, 0.420F, 0.920F},
+        {0.995F, 0.735F, 0.605F, 0.940F},
+        {0.996F, 0.865F, 0.860F, 0.960F},
+        {0.996F, 0.918F, 0.925F, 0.970F},
+        {0.995F, 0.890F, 0.860F, 0.975F},
+        {0.996F, 0.912F, 0.888F, 0.985F}}},
+      {{{0.999F, 0.950F, 0.850F, 0.990F},
+        {0.999F, 0.968F, 0.922F, 0.993F},
+        {1.000F, 0.985F, 0.978F, 0.995F},
+        {1.000F, 0.991F, 0.989F, 0.996F},
+        {1.000F, 0.988F, 0.978F, 0.997F},
+        {1.000F, 0.991F, 0.984F, 0.998F}}},
+  }};
   // In labels: the table's weight per cell, and the age at which a label weighs half.
   static constexpr double kPriorLabels = 4.0;
   static constexpr double kHalfLife = 4096.0;
   // A copy that fills a cycle at this chance runs without the draft, whose step costs more than it adds.
   static constexpr float kSure = 0.9F;
+
+  explicit LookupAcceptance(const Table &prior = kPrior) noexcept : prior_(&prior) {}
 
   [[nodiscard]] static uint32_t lengthBucket(uint32_t length);
   [[nodiscard]] static uint32_t depthBucket(uint32_t depth) noexcept;
@@ -145,6 +310,7 @@ private:
     double labels = 0.0;
   };
   using Counts = std::array<std::array<std::array<Count, kAgreements>, kDepthBuckets>, kLengthBuckets>;
+  const Table *prior_ = &kPrior;
   // The greedy lanes', then the sampled lanes'.
   std::array<Counts, 2> counts_{};
 };

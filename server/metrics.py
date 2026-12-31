@@ -224,6 +224,30 @@ PROMETHEUS_SERIES = {
     "splash_response_store_bytes": ("response_store", "bytes"),
 }
 
+# Rendered whenever the optional section is present in the native status.
+OPTIONAL_PROMETHEUS_SERIES = {
+    "splash_cross_lookup_active_tokens": ("cross_lookup", "active_tokens"),
+    "splash_cross_lookup_previous_tokens": ("cross_lookup", "previous_tokens"),
+    "splash_cross_lookup_host_bytes": ("cross_lookup", "host_bytes"),
+    "splash_cross_lookup_reclaimed_epochs_total": ("cross_lookup", "reclaimed_epochs"),
+    "splash_cross_lookup_cycles_total": ("cross_lookup", "cycles"),
+    "splash_cross_lookup_proposed_tokens_total": ("cross_lookup", "proposed_tokens"),
+    "splash_cross_lookup_accepted_tokens_total": ("cross_lookup", "accepted_tokens"),
+    "splash_cross_lookup_draft_skipped_cycles_total": (
+        "cross_lookup",
+        "draft_skipped_cycles",
+    ),
+    "splash_local_lookup_cycles_total": ("cross_lookup", "local_cycles"),
+    "splash_local_lookup_proposed_tokens_total": (
+        "cross_lookup",
+        "local_proposed_tokens",
+    ),
+    "splash_local_lookup_accepted_tokens_total": (
+        "cross_lookup",
+        "local_accepted_tokens",
+    ),
+}
+
 
 def prometheus_metrics(status):
     """Render low-cardinality metrics directly from the native status."""
@@ -318,7 +342,7 @@ def prometheus_metrics(status):
         if is_finite_number(count):
             name = f"splash_scheduler_decode_{width}_total"
             family(name, [f"{name} {count}"])
-    for name, path in PROMETHEUS_SERIES.items():
+    for name, path in (*PROMETHEUS_SERIES.items(), *OPTIONAL_PROMETHEUS_SERIES.items()):
         value = at(*path)
         if isinstance(value, bool):
             value = int(value)

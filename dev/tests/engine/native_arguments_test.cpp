@@ -179,7 +179,11 @@ void testServerCommandLines(const char *path) {
       {"prefill_bound_command", [](NativeArguments &read) { read.prefillBoundPerBuffer = false; }},
       {"recalibrate_ane", [](NativeArguments &read) { read.resources.aneFfn.recalibrate = true; }},
       {"activations_bf16", [](NativeArguments &read) { read.resources.int8Activations = ops::Int8Activations::Off; }},
-      {"verify_rows_all", [](NativeArguments &read) { read.resources.verifyRows = model::VerifyRows::All; }},
+      {"verify_rows_all",
+       [](NativeArguments &read) {
+         read.resources.verifyRows = model::VerifyRows::All;
+         read.resources.crossLookup = {.mode = model::CrossLookupConfig::Mode::Off};
+       }},
       // The defaults the server leaves out are the engine's: each meaning
       // names the value, so a change of the engine's default fails it.
       {"verify_rows_auto", [](NativeArguments &read) { read.resources.verifyRows = model::VerifyRows::Auto; }},
@@ -230,6 +234,13 @@ void testServerCommandLines(const char *path) {
       {"expert_file_cache", [](NativeArguments &read) { read.resources.expertFileCache = true; }},
       {"expert_file_cache_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.resources.sparseKvMemory = 1200 * (kGiB >> 10); }},
+      {"cross_lookup_auto", [](NativeArguments &) {}},
+      {"cross_lookup_off",
+       [](NativeArguments &read) { read.resources.crossLookup = {.mode = model::CrossLookupConfig::Mode::Off}; }},
+      {"cross_lookup_tokens",
+       [](NativeArguments &read) {
+         read.resources.crossLookup = {.mode = model::CrossLookupConfig::Mode::Tokens, .totalTokens = 2'000'000};
+       }},
   };
   const auto sameGiven = [](const std::optional<engine::AneFfnSetting::Given> &a, const std::optional<engine::AneFfnSetting::Given> &b) {
     return a.has_value() == b.has_value() && (!a || (a->share == b->share && a->minimumRows == b->minimumRows));
@@ -259,7 +270,7 @@ void testServerCommandLines(const char *path) {
            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
-           a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
+           a.verifyRows == b.verifyRows && a.crossLookup == b.crossLookup && a.int8Activations == b.int8Activations &&
            a.weights == b.weights && a.lanes == b.lanes;
   };
   const auto golden = readGolden(path);
@@ -306,6 +317,37 @@ void testVerifyRows() {
   require(parse(model, {"auto", "auto"}).resources.verifyRows == model::VerifyRows::Auto &&
               parse(model, {"auto", "auto", "--verify-rows", "auto"}).resources.verifyRows == model::VerifyRows::Auto,
           "--verify-rows auto was not the engine's rule");
+}
+
+// --cross-lookup defaults to auto, accepts auto|off|<tokens>, and is forced off under --verify-rows all.
+void testCrossLookup() {
+  using Mode = model::CrossLookupConfig::Mode;
+  const ModelDirectory model;
+  const NativeArguments def = parse(model, {"auto", "auto"});
+  require(def.resources.crossLookup.mode == Mode::Auto && def.resources.crossLookup.totalTokens == 0 &&
+              def.resources.crossLookup.minimumMatch == model::CrossLookupConfig::kDefaultMinimumMatch,
+          "cross-lookup defaults were unexpected");
+  const NativeArguments explicitAuto = parse(model, {"auto", "auto", "--cross-lookup", "auto"});
+  require(explicitAuto.resources.crossLookup.mode == Mode::Auto, "--cross-lookup auto was not read");
+  const NativeArguments explicitOff = parse(model, {"auto", "auto", "--cross-lookup", "off"});
+  require(explicitOff.resources.crossLookup.mode == Mode::Off, "--cross-lookup off was not read");
+  const NativeArguments explicitTokens = parse(model, {"auto", "auto", "--cross-lookup", "2097152"});
+  require(explicitTokens.resources.crossLookup.mode == Mode::Tokens &&
+              explicitTokens.resources.crossLookup.totalTokens == 2'097'152,
+          "--cross-lookup <tokens> did not reach the arguments");
+  const NativeArguments forcedOff =
+      parse(model, {"auto", "auto", "--cross-lookup", "524288", "--verify-rows", "all"});
+  require(forcedOff.resources.crossLookup.mode == Mode::Off,
+          "--verify-rows all did not force --cross-lookup off for deterministic parity");
+  const NativeArguments forcedOffReversed =
+      parse(model, {"auto", "auto", "--verify-rows", "all", "--cross-lookup", "auto"});
+  require(forcedOffReversed.resources.crossLookup.mode == Mode::Off,
+          "--verify-rows all did not force a subsequent --cross-lookup auto off");
+  for (const char *bad : {"on", "ON", "AUTO", "OFF", "0", "1", "-1", "512K", "16777217", ""})
+    rejects([&] { static_cast<void>(parse(model, {"auto", "auto", "--cross-lookup", bad})); },
+            "--cross-lookup requires auto, off or an integer in [2, 16777216]", "bad --cross-lookup accepted");
+  rejects([&] { static_cast<void>(parse(model, {"auto", "auto", "--cross-lookup-tokens", "524288"})); },
+          "unexpected argument --cross-lookup-tokens", "removed --cross-lookup-tokens was accepted");
 }
 
 // --contended-prefill-rows reaches the engine's contended floor as given, the
@@ -547,6 +589,7 @@ int main(int argc, char **argv) {
     testNeuralEngine();
     testInt8Activations();
     testVerifyRows();
+    testCrossLookup();
     testContendedPrefillRows();
     testPleFileCacheDefault();
     testStreamedMemoryAndSpill();

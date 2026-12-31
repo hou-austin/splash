@@ -79,6 +79,39 @@ class StatusContractTests(unittest.TestCase):
         self.assertIn('splash_disk_quota_given_up_total{kind="kv_copies"} 4', lines)
         self.assertIn('splash_disk_quota_given_up_total{kind="states_in_use"} 0', lines)
 
+    def test_cross_lookup_metrics_render_when_present(self):
+        status = json.loads(GOLDEN.read_text())
+        self.assertNotIn("splash_cross_lookup_cycles_total", prometheus_metrics(status))
+        status["cross_lookup"] = {
+            "total_tokens": 2097152,
+            "active_tokens": 100000,
+            "previous_tokens": 50000,
+            "host_bytes": 8500000,
+            "reclaimed_epochs": 1,
+            "cycles": 12,
+            "proposed_tokens": 90,
+            "accepted_tokens": 64,
+            "draft_skipped_cycles": 3,
+            "local_cycles": 40,
+            "local_proposed_tokens": 200,
+            "local_accepted_tokens": 160,
+        }
+        lines = prometheus_metrics(status).splitlines()
+        self.assertIn("# TYPE splash_cross_lookup_active_tokens gauge", lines)
+        self.assertIn("splash_cross_lookup_active_tokens 100000", lines)
+        self.assertIn("splash_cross_lookup_previous_tokens 50000", lines)
+        self.assertIn("splash_cross_lookup_host_bytes 8500000", lines)
+        self.assertIn("# TYPE splash_cross_lookup_reclaimed_epochs_total counter", lines)
+        self.assertIn("splash_cross_lookup_reclaimed_epochs_total 1", lines)
+        self.assertIn("# TYPE splash_cross_lookup_cycles_total counter", lines)
+        self.assertIn("splash_cross_lookup_cycles_total 12", lines)
+        self.assertIn("splash_cross_lookup_proposed_tokens_total 90", lines)
+        self.assertIn("splash_cross_lookup_accepted_tokens_total 64", lines)
+        self.assertIn("splash_cross_lookup_draft_skipped_cycles_total 3", lines)
+        self.assertIn("splash_local_lookup_cycles_total 40", lines)
+        self.assertIn("splash_local_lookup_proposed_tokens_total 200", lines)
+        self.assertIn("splash_local_lookup_accepted_tokens_total 160", lines)
+
     def test_every_metric_has_its_type_before_its_samples(self):
         # Without a type a counter's rate() holds no reset rule.
         status = json.loads(GOLDEN.read_text())

@@ -796,6 +796,22 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     });
     // auto where the verify budget chooses the rows, all where each lane verifies up to eight.
     w.field("verify_rows", executorTelemetry.verifyBudget ? "auto" : "all");
+    if (executorTelemetry.crossLookupEnabled) {
+      w.object("cross_lookup", [&] {
+        w.field("total_tokens", executorTelemetry.crossLookupTotalTokens)
+            .field("active_tokens", executorTelemetry.crossLookupActiveTokens)
+            .field("previous_tokens", executorTelemetry.crossLookupPreviousTokens)
+            .field("host_bytes", executorTelemetry.crossLookupHostBytes)
+            .field("reclaimed_epochs", executorTelemetry.crossLookupReclaimedEpochs)
+            .field("cycles", executorTelemetry.crossLookupCycles)
+            .field("proposed_tokens", executorTelemetry.crossLookupProposedTokens)
+            .field("accepted_tokens", executorTelemetry.crossLookupAcceptedTokens)
+            .field("draft_skipped_cycles", executorTelemetry.crossLookupDraftSkippedCycles)
+            .field("local_cycles", executorTelemetry.localLookupCycles)
+            .field("local_proposed_tokens", executorTelemetry.localLookupProposedTokens)
+            .field("local_accepted_tokens", executorTelemetry.localLookupAcceptedTokens);
+      });
+    }
     // null before a lane count's first cycle.
     w.object("step_residual_ms", [&] {
       for (const uint32_t lanes : model::ExecutionLimits::measuredLanes(plan.breakdown().maximumBatchWidth)) {

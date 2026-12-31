@@ -1159,6 +1159,32 @@ void testNoticesCarryTheTime() {
           "a notice did not carry the time on one line: " + notice);
 }
 
+void testCrossLookupStatus() {
+  StatusInputs status = representativeStatus();
+  require(status.json().find("\"cross_lookup\"") == std::string::npos,
+          "disabled cross-lookup unexpectedly emitted status section");
+  status.sample.telemetry.crossLookupEnabled = true;
+  status.sample.telemetry.crossLookupTotalTokens = 2'097'152;
+  status.sample.telemetry.crossLookupActiveTokens = 100'000;
+  status.sample.telemetry.crossLookupPreviousTokens = 50'000;
+  status.sample.telemetry.crossLookupHostBytes = 8'500'000;
+  status.sample.telemetry.crossLookupReclaimedEpochs = 1;
+  status.sample.telemetry.crossLookupCycles = 12;
+  status.sample.telemetry.crossLookupProposedTokens = 90;
+  status.sample.telemetry.crossLookupAcceptedTokens = 64;
+  status.sample.telemetry.crossLookupDraftSkippedCycles = 3;
+  status.sample.telemetry.localLookupCycles = 40;
+  status.sample.telemetry.localLookupProposedTokens = 200;
+  status.sample.telemetry.localLookupAcceptedTokens = 160;
+  const std::string json = status.json();
+  require(json.find("\"cross_lookup\":{\"total_tokens\":2097152,\"active_tokens\":100000,"
+                    "\"previous_tokens\":50000,\"host_bytes\":8500000,\"reclaimed_epochs\":1,"
+                    "\"cycles\":12,\"proposed_tokens\":90,\"accepted_tokens\":64,"
+                    "\"draft_skipped_cycles\":3,\"local_cycles\":40,\"local_proposed_tokens\":200,"
+                    "\"local_accepted_tokens\":160}") != std::string::npos,
+          "enabled cross-lookup telemetry was not serialized into /status: " + json);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1183,6 +1209,7 @@ int main(int argc, char **argv) {
     testThermalStateTransitions();
     testStderrLinesStayWhole();
     testNoticesCarryTheTime();
+    testCrossLookupStatus();
     std::cout << "runtime status tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

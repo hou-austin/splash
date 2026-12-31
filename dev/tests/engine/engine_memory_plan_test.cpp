@@ -1787,6 +1787,30 @@ TEST(ContextBoundNames) {
           "the context bound is misnamed");
 }
 
+TEST(CrossLookupMemoryBudget) {
+  const ModelMemoryProfile disabled = model();
+  const EngineMemoryPlan basePlan = test::requireMemoryPlan(device(), disabled);
+  require(basePlan.breakdown().crossLookupBytes == 0 &&
+              test::jsonOf(basePlan).find("cross_lookup_bytes") == std::string::npos,
+          "disabled cross-lookup unexpectedly changed memory plan or JSON");
+
+  ModelMemoryProfile enabled = model();
+  const splash::model::CrossLookupConfig config{.mode = splash::model::CrossLookupConfig::Mode::Tokens,
+                                                .totalTokens = 524288};
+  enabled.footprint.crossLookupBytes = config.hostBytes();
+  const EngineMemoryPlan crossPlan = test::requireMemoryPlan(device(), enabled);
+  const auto &base = basePlan.breakdown();
+  const auto &cross = crossPlan.breakdown();
+  require(cross.crossLookupBytes == 524288ULL * splash::model::kLookupIndexTokenBytes &&
+              cross.fixedRuntimeBytes == base.fixedRuntimeBytes + cross.crossLookupBytes &&
+              cross.dynamicBudgetBytes == base.dynamicBudgetBytes - cross.crossLookupBytes,
+          "enabled cross-lookup did not deduct exact host ceiling from dynamic budget");
+  const std::string json = test::jsonOf(crossPlan);
+  require(json.find("\"cross_lookup_bytes\":" + std::to_string(cross.crossLookupBytes)) != std::string::npos &&
+              cross.describe().find("cross-session lookup index:") != std::string::npos,
+          "enabled cross-lookup bytes missing from memory plan JSON or description");
+}
+
 } // namespace
 
 TEST(DeviceValidationNamesTheMacosFloor) {

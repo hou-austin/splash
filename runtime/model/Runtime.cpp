@@ -249,6 +249,11 @@ struct Runtime::Impl {
     std::shared_ptr<ImageRows> rows;
   };
 
+  // Where a lane's current lookup chain came from.
+  enum class LookupSource : uint8_t { None, Local, Cross };
+  static constexpr uint64_t kWarmupRequestBase =
+      std::numeric_limits<uint64_t>::max() - ExecutionLimits::maximumBatchWidth;
+
   struct Request final {
     uint64_t id = 0;
     uint32_t stateLane = 0;
@@ -300,6 +305,11 @@ struct Runtime::Impl {
     // The lookup chain its current cycle verifies beside the draft's tree, and its match's length; empty without one.
     uint32_t lookupLength = 0;
     std::vector<uint32_t> lookupChain;
+    LookupSource lookupSource = LookupSource::None;
+    GlobalLookupIndex::CrossMatch crossMatch{};
+    // Prompt/decode prefix offset already ingested into the engine-wide cross-session lookup index.
+    uint64_t globalIngested = 0;
+    bool globalIngestedAny = false;
     // Chances of the anchor's children in its latest draft tree, best first. `joined` are those on the lookup
     // chain's path; they count only in a cycle without a host chain.
     struct Chances final {
@@ -449,6 +459,9 @@ struct Runtime::Impl {
   uint32_t mostStepRows = 0;
   // How often lookup chains are accepted, taught by every unconstrained request under --verify-rows auto.
   LookupAcceptance lookupAcceptance;
+  CrossLookupConfig crossLookupConfig;
+  GlobalLookupIndex globalLookup;
+  LookupAcceptance crossLookupAcceptance{LookupAcceptance::kCrossPrior};
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V; null when the target's K/V does not spill.
   KvBlockCache *blockCache;
@@ -592,6 +605,16 @@ struct Runtime::Impl {
   // (row, token) pairs that replace tokens of a constrained request's next tree, by request.
   std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> treeTokens;
 #endif
+  static CrossLookupConfig effectiveCrossLookup(const RuntimeContext &value) noexcept {
+    CrossLookupConfig config = value.crossLookup;
+    if (value.verifyRows == VerifyRows::All || config.mode != CrossLookupConfig::Mode::Tokens ||
+        config.totalTokens < CrossLookupConfig::kMinimumTokens) {
+      config.mode = CrossLookupConfig::Mode::Off;
+      config.totalTokens = 0;
+    }
+    return config;
+  }
+
   explicit Impl(RuntimeContext value)
       : backend(value.backend),
         model(value.model),
@@ -614,6 +637,8 @@ struct Runtime::Impl {
                    withoutLora(targetModel->vocabularyProjection()).leadingBits(),
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
+        crossLookupConfig(effectiveCrossLookup(value)),
+        globalLookup(crossLookupConfig.enabled() ? crossLookupConfig.totalTokens : 0U, crossLookupConfig.minimumMatch),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(limitsWith(aneFfn)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
@@ -1352,6 +1377,20 @@ struct Runtime::Impl {
                                        penalties.repetition != 1.0F);
   }
 
+  // Prompt offset where cross-session ingestion starts: skips cached prefix (keeping up to kLongestMatch overlap
+  // tokens for boundary continuity) and caps any single prompt to epochCap / 2 (taking the tail).
+  [[nodiscard]] uint64_t globalIngestStart(size_t promptSize, uint32_t restoredTokens) const noexcept {
+    if (!crossLookupConfig.enabled() || !globalLookup.epochCap())
+      return promptSize;
+    const uint64_t singleCap = std::max<uint32_t>(1, globalLookup.epochCap() / 2);
+    uint64_t start = 0;
+    if (restoredTokens > 0)
+      start = restoredTokens > LookupIndex::kLongestMatch ? restoredTokens - LookupIndex::kLongestMatch : 0;
+    if (promptSize > start && promptSize - start > singleCap)
+      start = promptSize - singleCap;
+    return std::min<uint64_t>(start, promptSize);
+  }
+
   // The one place a selected token becomes the pending anchor. `tokens` are one step's selections in order, the
   // new anchor last. Call between the command that selected them and the next that reads the lane's words.
   void commitSelected(Request &entry, std::span<const uint32_t> tokens) {
@@ -1365,11 +1404,17 @@ struct Runtime::Impl {
     entry.tokens.insert(entry.tokens.end(), tokens.begin(), tokens.end() - 1);
     entry.pendingToken = tokens.back();
     entry.lookup.append(tokens);
+    if (crossLookupConfig.enabled() && entry.id < kWarmupRequestBase && entry.scoreTokens.empty() &&
+        entry.maxNewTokens >= 2) {
+      globalLookup.append(entry.id, tokens, entry.globalIngestedAny);
+      entry.globalIngested = entry.tokens.size() + 1;
+      entry.globalIngestedAny = true;
+    }
   }
 
   // Indexes the request's tokens through `end` while the GPU runs that chunk; a chunk run again adds nothing.
   // Requests that never reach a decode cycle are not indexed.
-  static void followPrompt(Request &entry, uint64_t end) {
+  void followPrompt(Request &entry, uint64_t end) {
     if (!entry.scoreTokens.empty() || entry.maxNewTokens < 2)
       return;
     LookupIndex &index = entry.lookup;
@@ -1378,6 +1423,20 @@ struct Runtime::Impl {
       index.append(std::span(entry.tokens).subspan(held, end - held));
     if (end == entry.tokens.size() && entry.pendingToken && index.tokens().size() == end)
       index.append({&*entry.pendingToken, 1});
+    if (crossLookupConfig.enabled() && entry.id < kWarmupRequestBase) {
+      if (entry.globalIngested < end) {
+        const auto start = static_cast<size_t>(entry.globalIngested);
+        const auto count = static_cast<size_t>(end - entry.globalIngested);
+        globalLookup.append(entry.id, std::span(entry.tokens).subspan(start, count), entry.globalIngestedAny);
+        entry.globalIngested = end;
+        entry.globalIngestedAny = true;
+      }
+      if (end == entry.tokens.size() && entry.pendingToken && entry.globalIngested == end) {
+        globalLookup.append(entry.id, {&*entry.pendingToken, 1}, entry.globalIngestedAny);
+        entry.globalIngested = end + 1;
+        entry.globalIngestedAny = true;
+      }
+    }
   }
 
   // A token outside the vocabulary is the kernels' sentinel for a row with no selectable logit; it fails the lane,
@@ -2414,6 +2473,9 @@ struct Runtime::Impl {
   // A thinking cutoff's tokens come first, then the tokens the grammar forces, then a lookup chain.
   LaneProposals proposeChain(Request &entry, uint32_t lane, const ops::SamplingPolicy &policy, uint32_t depth) {
     entry.lookupChain.clear();
+    entry.lookupLength = 0;
+    entry.lookupSource = LookupSource::None;
+    entry.crossMatch = {};
     if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0)
       return proposeForcedChain(lane, policy.thinkingCutoff->end.first(forced), depth);
     return entry.grammarChain.empty() ? proposeLookup(entry, lane, depth)
@@ -2439,26 +2501,63 @@ struct Runtime::Impl {
 
   // The chances of the tokens of `copy`, after a match of `length` tokens: 0 from a stop token on that the lane
   // never selects.
-  std::vector<float> copyChances(const Request &entry, std::span<const uint32_t> copy, uint32_t length) const {
+  std::vector<float> copyChances(const Request &entry, std::span<const uint32_t> copy, uint32_t length,
+                                 const LookupAcceptance &acceptance) const {
+    if (copy.empty() || length < LookupIndex::kMinimumMatch)
+      return {};
     const ops::SamplingPolicy policy = samplingPolicy(entry);
     const auto end = std::ranges::find_if(
         copy, [&](uint32_t token) { return policy.excludesStopTokens && isStopToken(geometry, token); });
     std::vector<float> chances =
-        lookupAcceptance.chances(policy.samples(), length, static_cast<uint32_t>(end - copy.begin()));
+        acceptance.chances(policy.samples(), length, static_cast<uint32_t>(end - copy.begin()));
     chances.resize(copy.size());
     return chances;
   }
 
-  // Proposes the tokens that followed the latest earlier occurrence of the lane's last tokens. The host's chances
-  // cannot know whether the draft agrees; the selector reads the rate of each agreement.
+  // Proposes the tokens that followed the latest earlier occurrence of the lane's last tokens, arbitrating between
+  // the request's own index and the engine-wide cross-session index by expected accepted tokens.
   LaneProposals proposeLookup(Request &entry, uint32_t lane, uint32_t depth) {
     const LookupIndex &index = entry.lookup;
     if (index.tokens().size() != entry.tokens.size() + 1 || index.tokens().back() != *entry.pendingToken)
       throw std::logic_error("a lookup index does not hold its request's tokens");
-    const std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
-    if (chain.empty())
+    const uint32_t maxChain = std::min(depth, SPLASH_TREE_CHAIN_TOKENS);
+    const std::span<const uint32_t> localChain = index.proposals(maxChain);
+    const uint32_t localLength = localChain.empty() ? 0 : index.match().length;
+    std::vector<float> localChances =
+        localChain.empty() ? std::vector<float>{} : copyChances(entry, localChain, localLength, lookupAcceptance);
+
+    GlobalLookupIndex::CrossMatch crossMatch{};
+    std::span<const uint32_t> crossChain{};
+    std::vector<float> crossChances;
+    if (crossLookupConfig.enabled() && entry.id < kWarmupRequestBase && maxChain > 0) {
+      const std::span<const uint32_t> allTokens = index.tokens();
+      const std::span<const uint32_t> tail =
+          allTokens.last(std::min<size_t>(allTokens.size(), LookupIndex::kLongestMatch));
+      crossMatch = globalLookup.matchTail(tail, entry.id);
+      if (crossMatch.length) {
+        crossChain = globalLookup.proposals(crossMatch, maxChain);
+        if (!crossChain.empty())
+          crossChances = copyChances(entry, crossChain, crossMatch.length, crossLookupAcceptance);
+      }
+    }
+
+    const auto expectedTokens = [](std::span<const float> chances) noexcept {
+      float sum = 0.0F;
+      for (const float p : chances)
+        sum += p;
+      return sum;
+    };
+    constexpr float kCrossHysteresis = 0.15F;
+    const float localExpected = expectedTokens(localChances);
+    const float crossExpected = expectedTokens(crossChances);
+    const bool useCross = !crossChain.empty() && crossExpected > localExpected + kCrossHysteresis;
+    if (!useCross && localChain.empty())
       return {};
-    const uint32_t length = index.match().length;
+
+    const std::span<const uint32_t> chain = useCross ? crossChain : localChain;
+    const uint32_t length = useCross ? crossMatch.length : localLength;
+    const LookupAcceptance &acceptance = useCross ? crossLookupAcceptance : lookupAcceptance;
+    std::vector<float> chances = useCross ? std::move(crossChances) : std::move(localChances);
     const bool samples = samplingEnabled(entry);
     auto *tokens = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
     auto *rates = contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates");
@@ -2466,18 +2565,26 @@ struct Runtime::Impl {
       tokens[at] = chain[at];
       for (uint32_t agreement = 0; agreement < SPLASH_TREE_AGREEMENTS; ++agreement)
         rates[at * SPLASH_TREE_AGREEMENTS + agreement] =
-            lookupAcceptance.rate(samples, length, at, static_cast<LookupAgreement>(agreement));
+            acceptance.rate(samples, length, at, static_cast<LookupAgreement>(agreement));
     }
+    entry.lookupSource = useCross ? LookupSource::Cross : LookupSource::Local;
+    entry.crossMatch = useCross ? crossMatch : GlobalLookupIndex::CrossMatch{};
     entry.lookupLength = length;
     // A copy: its index grows when the cycle's selections commit.
     entry.lookupChain.assign(chain.begin(), chain.end());
-    return {.chances = copyChances(entry, chain, length)};
+    return {.chances = std::move(chances)};
   }
 
   // The chances of the copy the lane goes on with once it retained `rows` rows.
   std::vector<float> nextCopyChances(const Request &entry, uint32_t rows) const {
+    if (entry.lookupSource == LookupSource::Cross && entry.crossMatch.length) {
+      const std::span<const uint32_t> copy = globalLookup.proposals(entry.crossMatch, rows + kDecodeRows - 1);
+      return copyChances(entry, copy.subspan(std::min<size_t>(rows, copy.size())), entry.crossMatch.length + rows,
+                         crossLookupAcceptance);
+    }
     const std::span<const uint32_t> copy = entry.lookup.proposals(rows + kDecodeRows - 1);
-    return copyChances(entry, copy.subspan(std::min<size_t>(rows, copy.size())), entry.lookup.match().length + rows);
+    return copyChances(entry, copy.subspan(std::min<size_t>(rows, copy.size())), entry.lookup.match().length + rows,
+                       lookupAcceptance);
   }
 
   // A lane's tree as its last cycle grew it: the scores are pairs of draft probability and estimate.
@@ -2839,8 +2946,23 @@ struct Runtime::Impl {
           lookupOutcome(entry.lookupChain, tree.tokens, tree.rows,
                         std::min<uint32_t>(laneResult.rows.rows, tree.rows.size()), retained,
                         {candidates + lane * cells, laneResult.drafted ? cells : 0});
-      if (!outcome.verified.empty())
-        lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
+      if (!outcome.verified.empty()) {
+        if (entry.lookupSource == LookupSource::Cross) {
+          crossLookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
+          if (entry.id < kWarmupRequestBase) {
+            ++counters.crossLookupCycles;
+            counters.crossLookupProposedTokens += outcome.verified.size();
+            counters.crossLookupAcceptedTokens += outcome.accepted;
+          }
+        } else {
+          lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
+          if (entry.id < kWarmupRequestBase) {
+            ++counters.localLookupCycles;
+            counters.localLookupProposedTokens += outcome.verified.size();
+            counters.localLookupAcceptedTokens += outcome.accepted;
+          }
+        }
+      }
     }
     verifyBudget->observe(observed);
   }
@@ -3154,6 +3276,11 @@ void Runtime::suspend(uint64_t requestId) {
   entry.draftRebuild.reset();
   // The index is large; a resume's replay builds it again.
   entry.lookup = LookupIndex();
+  entry.lookupChain.clear();
+  entry.lookupLength = 0;
+  entry.lookupSource = Impl::LookupSource::None;
+  entry.crossMatch = {};
+  entry.globalIngestedAny = false;
   entry.replayingGeneration |= entry.promptComplete;
   entry.promptComplete = false;
   entry.resident = false;
@@ -3184,6 +3311,9 @@ StateAdmission Runtime::resume(const ModelRequest &request) {
     entry.maxNewTokens = request.maxNewTokens;
     entry.images = std::move(images);
     entry.restoredTokens = request.restoredTokens;
+    entry.globalIngested =
+        std::max<uint64_t>(entry.globalIngested, impl_->globalIngestStart(entry.tokens.size(), entry.restoredTokens));
+    entry.globalIngestedAny = false;
     impl_->bindPenalties(entry, request.prompt);
   }
   rollback.committed = admission.granted();
@@ -3216,6 +3346,8 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.resident = true;
   entry.images = std::move(images);
   entry.restoredTokens = request.restoredTokens;
+  entry.globalIngested = impl_->globalIngestStart(entry.tokens.size(), entry.restoredTokens);
+  entry.globalIngestedAny = false;
   impl_->bindPenalties(entry, request.prompt);
   auto [_, inserted] = impl_->requests.emplace(request.id, std::move(entry));
   if (!inserted) {
@@ -3576,7 +3708,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
                    : impl->backend.submitCommandAsync(graph.command(), completion),
       std::move(finish), std::move(count));
   for (uint32_t lane = 0; lane < items.size(); ++lane)
-    Impl::followPrompt(*entries[lane], items[lane].logicalPosition + items[lane].tokenCount);
+    impl_->followPrompt(*entries[lane], items[lane].logicalPosition + items[lane].tokenCount);
   return ticket;
 }
 
@@ -3698,6 +3830,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
   for (Impl::DecodeLaneResult &lane : lanes)
     lane.drafted = drafted;
+  if (!drafted && !impl_->forcedStep && impl_->crossLookupConfig.enabled()) {
+    bool usedCross = false;
+    for (uint32_t lane = 0; lane < width; ++lane)
+      usedCross = usedCross || requests[lane]->lookupSource == Impl::LookupSource::Cross;
+    if (usedCross)
+      ++impl_->counters.crossLookupDraftSkippedCycles;
+  }
   // The GPU derives the next draft's tokens, and a streamed token table's rows wait for the host.
   ahead = ahead && !impl_->targetModel->stagesDraftTokens();
 
@@ -3918,7 +4057,13 @@ ModelMemoryAdmission Runtime::reserveSpilledReads(uint64_t requestId, SpilledRea
 }
 
 uint64_t Runtime::releaseIdleBuffer(bool keepLane) noexcept {
-  return impl_->states.releaseOneIdle(keepLane);
+  if (const uint64_t stateBytes = impl_->states.releaseOneIdle(keepLane))
+    return stateBytes;
+  // Under aggressive reclamation (keepLane == false), drop the older cross-session lookup epoch
+  // to relieve host RAM pressure without misreporting host bytes as Metal state ledger bytes.
+  if (!keepLane && impl_->globalLookup.reclaimPreviousEpoch())
+    ++impl_->counters.crossLookupReclaimedEpochs;
+  return 0;
 }
 
 std::optional<std::string>
@@ -4488,6 +4633,11 @@ ModelTelemetry Runtime::telemetry() const noexcept {
   result.visionArenaBytes = impl_->vision ? impl_->vision->arenaBytes() : 0;
   result.embeddingCacheBytes = impl_->embeddingCacheBytes;
   result.verifyBudget = impl_->verifyBudget.has_value();
+  result.crossLookupEnabled = impl_->crossLookupConfig.enabled();
+  result.crossLookupTotalTokens = impl_->globalLookup.totalTokens();
+  result.crossLookupActiveTokens = impl_->globalLookup.activeTokens().size();
+  result.crossLookupPreviousTokens = impl_->globalLookup.previousTokens().size();
+  result.crossLookupHostBytes = impl_->globalLookup.approximateHostBytes();
   for (uint32_t lanes = 1; impl_->stepCosts && lanes <= impl_->geometry.target.lanes; ++lanes)
     result.stepResidualMilliseconds[lanes - 1] = impl_->stepCosts->residual(lanes);
   result.stateHeldImageBytes = impl_->heldRowsBytes(false);

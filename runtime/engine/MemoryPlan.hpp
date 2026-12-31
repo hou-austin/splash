@@ -90,6 +90,8 @@ struct ModelMemoryFootprint {
   // Room for cached states beside one request's K/V, only in a plan that streams.
   uint64_t cachedStatesBytes = 0;
   uint64_t restoreStateBytes = 0;
+  // Upper-bound host memory for the 2-epoch cross-session lookup index; zero when disabled.
+  uint64_t crossLookupBytes = 0;
 };
 
 // For requests whose K/V lies on the SSD. Readers and tables at the most of any extent size, chosen only later.

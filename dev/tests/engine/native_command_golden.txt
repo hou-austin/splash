@@ -74,3 +74,6 @@ prefill_full | --prefill-mode full | auto auto --prefill-mode full
 prefill_bound | --prefill-bound-ms 3000 | auto auto --prefill-bound-ms 3000
 prefill_bound_command | --prefill-bound-scope command | auto auto --prefill-bound-scope command
 contended_prefill_rows | --contended-prefill-rows 128 | auto auto --contended-prefill-rows 128
+cross_lookup_auto | --cross-lookup auto | auto auto
+cross_lookup_off | --cross-lookup off | auto auto --cross-lookup off
+cross_lookup_tokens | --cross-lookup 2M | auto auto --cross-lookup 2000000
