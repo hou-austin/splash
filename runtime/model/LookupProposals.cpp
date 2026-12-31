@@ -464,7 +464,7 @@ float LookupAcceptance::rate(bool samples, uint32_t length, uint32_t depth, Look
   const auto a = static_cast<uint32_t>(agreement);
   const Count &count = counts_[samples][l][d][a];
   const double s = scale_[samples];
-  return static_cast<float>((count.accepted * s + kPriorLabels * (*prior_)[l][d][a]) /
+  return static_cast<float>((count.accepted * s + kPriorLabels * kPrior[l][d][a]) /
                             (count.labels * s + kPriorLabels));
 }
 

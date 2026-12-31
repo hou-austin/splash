@@ -662,22 +662,12 @@ void globalLookupRingWrapAndWarmOverlap() {
           "cached prefix before overlap window was unexpectedly ingested");
 }
 
-void crossPriorLazyDecayAndSampledWarmup() {
+void lazyDecayAndSampledWarmup() {
   const auto &localTable = LookupAcceptance::kPrior;
-  const auto &crossTable = LookupAcceptance::kCrossPrior;
   const auto unknown = static_cast<uint32_t>(LookupAgreement::Unknown);
 
-  // Derived kCrossPrior stays strictly <= kPrior, conservative at short lengths, and converges at length 64.
-  for (uint32_t l = 0; l < LookupAcceptance::kLengthBuckets; ++l)
-    for (uint32_t d = 0; d < LookupAcceptance::kDepthBuckets; ++d)
-      for (uint32_t a = 0; a < LookupAcceptance::kAgreements; ++a)
-        require(crossTable[l][d][a] <= localTable[l][d][a], "kCrossPrior exceeded kPrior");
-  require(crossTable[0][0][unknown] < 0.50F && crossTable[1][0][unknown] < 0.50F &&
-              std::fabs(crossTable[5][0][unknown] - localTable[5][0][unknown]) < 1e-6F,
-          "kCrossPrior did not exhibit short-conservative / long-convergent profile");
-
   LookupAcceptance local;
-  LookupAcceptance cross(LookupAcceptance::kCrossPrior);
+  LookupAcceptance cross;
   require(cross.observedLabels(kGreedy) == 0 && cross.observedLabels(kSampled) == 0,
           "fresh LookupAcceptance reported nonzero observed labels");
   const std::array<LookupAgreement, 4> acceptedChain{LookupAgreement::Top, LookupAgreement::Top,
@@ -889,7 +879,7 @@ int main(int argc, char **argv) {
     globalLookupSelfExclusionAndMultiScale();
     globalLookupContinuationCursor();
     globalLookupRingWrapAndWarmOverlap();
-    crossPriorLazyDecayAndSampledWarmup();
+    lazyDecayAndSampledWarmup();
     thinkingFilterSkipsBlocksAndPreservesToolCalls();
     globalLookupReclamationAndAutoSizing();
   } catch (const std::exception &error) {

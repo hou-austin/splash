@@ -474,7 +474,7 @@ struct Runtime::Impl {
   CrossLookupConfig crossLookupConfig;
   ThinkingTags thinkingTags{};
   GlobalLookupIndex globalLookup;
-  LookupAcceptance crossLookupAcceptance{LookupAcceptance::kCrossPrior};
+  LookupAcceptance crossLookupAcceptance;
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V; null when the target's K/V does not spill.
   KvBlockCache *blockCache;

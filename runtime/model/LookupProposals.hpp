@@ -331,22 +331,6 @@ public:
         {1.000F, 0.990F, 0.981F, 0.998F},
         {1.000F, 0.993F, 0.986F, 0.999F}}},
   }};
-  // Derived from kPrior by dampening short cross-session matches (lengths 3-15) so spurious collisions
-  // never skip drafting, while converging to kPrior at lengths 32-64.
-  static constexpr Table kCrossPrior = []() constexpr noexcept {
-    constexpr std::array<float, kLengthBuckets> kLengthScale{0.40F, 0.55F, 0.78F, 0.92F, 0.98F, 1.00F};
-    Table table = kPrior;
-    for (uint32_t l = 0; l < kLengthBuckets; ++l) {
-      const float scale = kLengthScale[l];
-      const float topScale = 0.93F + 0.07F * scale;
-      for (uint32_t d = 0; d < kDepthBuckets; ++d) {
-        table[l][d][0] *= topScale;
-        for (uint32_t a = 1; a < kAgreements; ++a)
-          table[l][d][a] *= scale;
-      }
-    }
-    return table;
-  }();
   // In labels: the table's weight per cell, and the age at which a label weighs half.
   static constexpr double kPriorLabels = 4.0;
   static constexpr double kHalfLife = 4096.0;
@@ -354,8 +338,6 @@ public:
   static constexpr float kSure = 0.9F;
   // Minimum sampled labels before a cross-session copy may skip running the draft model.
   static constexpr uint64_t kSampledWarmupLabels = 16;
-
-  explicit LookupAcceptance(const Table &prior = kPrior) noexcept : prior_(&prior) {}
 
   [[nodiscard]] static uint32_t lengthBucket(uint32_t length);
   [[nodiscard]] static uint32_t depthBucket(uint32_t depth) noexcept;
@@ -378,7 +360,6 @@ private:
     double labels = 0.0;
   };
   using Counts = std::array<std::array<std::array<Count, kAgreements>, kDepthBuckets>, kLengthBuckets>;
-  const Table *prior_ = &kPrior;
   // The greedy lanes', then the sampled lanes', with lazy per-polarity decay scales.
   std::array<Counts, 2> counts_{};
   std::array<double, 2> scale_{1.0, 1.0};
