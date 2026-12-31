@@ -45,6 +45,12 @@ constexpr std::array<uint64_t, 12> kNgramMults = {
   return tag ? tag : uint16_t{1};
 }
 
+[[nodiscard]] inline uint64_t saltHash(ModelCacheSalt salt) noexcept {
+  if (!salt.lo && !salt.hi)
+    return 0;
+  return mix64(salt.lo ^ mix64(salt.hi));
+}
+
 } // namespace
 
 LookupIndex::LookupIndex() : nodes_(1), table_(kInitialSlots) {}
@@ -168,9 +174,33 @@ void GlobalLookupIndex::resetContents() noexcept {
   std::ranges::fill(ring_, kBoundarySentinel);
   std::ranges::fill(table5_, Slot{});
   std::ranges::fill(table12_, Slot{});
+  saltSpans_.clear();
   head_ = 1;
+  ++generation_;
   runLength_ = 0;
   lastRequestId_ = 0;
+  lastSalt_ = {};
+}
+
+void GlobalLookupIndex::pruneSaltSpans() noexcept {
+  if (saltSpans_.size() <= 64 || head_ <= cap_)
+    return;
+  const uint64_t oldestLive = head_ - cap_;
+  size_t drop = 0;
+  while (drop + 1 < saltSpans_.size() && uint64_t{saltSpans_[drop + 1].startPos} <= oldestLive)
+    ++drop;
+  if (drop)
+    saltSpans_.erase(saltSpans_.begin(), saltSpans_.begin() + static_cast<std::ptrdiff_t>(drop));
+}
+
+ModelCacheSalt GlobalLookupIndex::saltOf(uint32_t absPos) const noexcept {
+  if (saltSpans_.empty())
+    return {};
+  if (saltSpans_.size() == 1)
+    return saltSpans_.front().salt;
+  const auto it = std::upper_bound(saltSpans_.begin(), saltSpans_.end(), absPos,
+                                   [](uint32_t p, const SaltSpan &s) { return p < s.startPos; });
+  return it == saltSpans_.begin() ? ModelCacheSalt{} : std::prev(it)->salt;
 }
 
 template <uint32_t Ways>
@@ -211,7 +241,8 @@ void GlobalLookupIndex::insertSlot(Slot *bucket, uint32_t pos, uint16_t sTag, ui
   bucket[victim] = {pos, sTag, tHash};
 }
 
-void GlobalLookupIndex::append(uint64_t requestId, std::span<const uint32_t> tokens, bool contiguous) {
+void GlobalLookupIndex::append(uint64_t requestId, ModelCacheSalt salt, std::span<const uint32_t> tokens,
+                               bool contiguous) {
   if (!cap_ || tokens.empty())
     return;
   ensureAllocated();
@@ -223,14 +254,19 @@ void GlobalLookupIndex::append(uint64_t requestId, std::span<const uint32_t> tok
     resetContents();
     contiguous = false;
   }
-  if (head_ > 1 && (!contiguous || lastRequestId_ != requestId) &&
+  if (head_ > 1 && (!contiguous || lastRequestId_ != requestId || lastSalt_ != salt) &&
       ring_[static_cast<uint32_t>(head_ - 1) & mask_] != kBoundarySentinel) {
     writeRing(static_cast<uint32_t>(head_) & mask_, kBoundarySentinel);
     ++head_;
     runLength_ = 0;
   }
+  if (saltSpans_.empty() || saltSpans_.back().salt != salt) {
+    saltSpans_.push_back({static_cast<uint32_t>(head_), salt});
+    pruneSaltSpans();
+  }
 
   const uint16_t sTag = makeSessionTag(requestId);
+  const uint64_t sHash = saltHash(salt);
   for (const uint32_t tok : tokens) {
     const auto pos = static_cast<uint32_t>(head_);
     writeRing(pos & mask_, tok);
@@ -247,7 +283,7 @@ void GlobalLookupIndex::append(uint64_t requestId, std::span<const uint32_t> tok
       const uint32_t t2 = ring_[(pos - 2) & mask_];
       const uint32_t t3 = ring_[(pos - 3) & mask_];
       const uint32_t t4 = ring_[(pos - 4) & mask_];
-      const uint64_t h5 = hash5(t0, t1, t2, t3, t4);
+      const uint64_t h5 = mix64(hash5(t0, t1, t2, t3, t4) ^ sHash);
       insertSlot<kWays5>(table5_.data() + ((h5 & mask5_) * kWays5), pos, sTag,
                          static_cast<uint16_t>(h5 >> 48));
 
@@ -257,13 +293,14 @@ void GlobalLookupIndex::append(uint64_t requestId, std::span<const uint32_t> tok
                        (uint64_t{t4} * kNgramMults[4]);
         for (uint32_t k = 5; k < 12; ++k)
           h12 ^= uint64_t{ring_[(pos - k) & mask_]} * kNgramMults[k];
-        h12 = mix64(h12);
+        h12 = mix64(h12 ^ sHash);
         insertSlot<kWays12>(table12_.data() + ((h12 & mask12_) * kWays12), pos, sTag,
                             static_cast<uint16_t>(h12 >> 48));
       }
     }
   }
   lastRequestId_ = requestId;
+  lastSalt_ = salt;
 }
 
 void GlobalLookupIndex::appendBoundary() {
@@ -299,14 +336,18 @@ uint64_t GlobalLookupIndex::reclaimMemory() noexcept {
   std::vector<uint32_t>().swap(ring_);
   std::vector<Slot>().swap(table5_);
   std::vector<Slot>().swap(table12_);
+  std::vector<SaltSpan>().swap(saltSpans_);
   head_ = 1;
+  ++generation_;
   runLength_ = 0;
   lastRequestId_ = 0;
+  lastSalt_ = {};
   return freed;
 }
 
 GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint32_t> tail,
-                                                           uint64_t excludeRequestId) const noexcept {
+                                                           uint64_t excludeRequestId,
+                                                           ModelCacheSalt salt) const noexcept {
   if (!cap_ || ring_.empty() || head_ <= minimumMatch_ || tail.size() < minimumMatch_)
     return {};
   const size_t n = tail.size();
@@ -318,6 +359,7 @@ GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint3
     return {};
 
   const uint16_t excludeTag = makeSessionTag(excludeRequestId);
+  const uint64_t sHash = saltHash(salt);
   CrossMatch best{};
   bool bestHasCont = false;
 
@@ -330,6 +372,8 @@ GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint3
         continue;
       const uint64_t age = head_ - uint64_t{s.absPos};
       if (age == 0 || age > cap_)
+        continue;
+      if (saltOf(s.absPos) != salt)
         continue;
       const uint64_t maxValidBack = std::min<uint64_t>(uint64_t{cap_} - age + 1, uint64_t{s.absPos});
       const uint32_t maxBack = static_cast<uint32_t>(std::min<uint64_t>(tailRun, maxValidBack));
@@ -361,16 +405,42 @@ GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint3
     uint64_t h12 = 0;
     for (uint32_t k = 0; k < 12; ++k)
       h12 ^= uint64_t{tail[n - 1 - k]} * kNgramMults[k];
-    h12 = mix64(h12);
+    h12 = mix64(h12 ^ sHash);
     evalBucket(table12_.data() + ((h12 & mask12_) * kWays12), kWays12, static_cast<uint16_t>(h12 >> 48));
     if (best.length == tailRun && bestHasCont)
       return best;
   }
 
   // Probe 5-gram table.
-  const uint64_t h5 = hash5(tail[n - 1], tail[n - 2], tail[n - 3], tail[n - 4], tail[n - 5]);
+  const uint64_t h5 = mix64(hash5(tail[n - 1], tail[n - 2], tail[n - 3], tail[n - 4], tail[n - 5]) ^ sHash);
   evalBucket(table5_.data() + ((h5 & mask5_) * kWays5), kWays5, static_cast<uint16_t>(h5 >> 48));
   return best;
+}
+
+GlobalLookupIndex::CrossMatch GlobalLookupIndex::advanceCursor(uint32_t prevEnd, uint32_t prevLength,
+                                                               std::span<const uint32_t> newlyCommitted,
+                                                               ModelCacheSalt salt,
+                                                               uint64_t expectedGeneration) const noexcept {
+  if (!cap_ || ring_.empty() || !prevEnd || !prevLength || newlyCommitted.empty() ||
+      expectedGeneration != generation_) {
+    return {};
+  }
+  const uint64_t newEnd = uint64_t{prevEnd} + newlyCommitted.size();
+  // Require both prevEnd and newEnd (plus at least one continuation token past newEnd) to remain live.
+  if (newEnd + 1 >= head_ || head_ - uint64_t{prevEnd} > cap_)
+    return {};
+  if (saltOf(prevEnd) != salt || saltOf(static_cast<uint32_t>(newEnd)) != salt)
+    return {};
+  for (size_t i = 0; i < newlyCommitted.size(); ++i) {
+    const uint32_t ringTok = ring_[(prevEnd + 1 + static_cast<uint32_t>(i)) & mask_];
+    if (ringTok == kBoundarySentinel || ringTok != newlyCommitted[i])
+      return {};
+  }
+  if (ring_[(static_cast<uint32_t>(newEnd) + 1) & mask_] == kBoundarySentinel)
+    return {};
+  const auto newLength = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{prevLength} + newlyCommitted.size(),
+                                                                  kLongestMatch));
+  return {newLength, static_cast<uint32_t>(newEnd)};
 }
 
 std::span<const uint32_t> GlobalLookupIndex::proposals(CrossMatch match, uint32_t count) const noexcept {
@@ -430,6 +500,7 @@ void LookupAcceptance::observe(bool samples, uint32_t length, std::span<const Lo
   const size_t labels = std::min<size_t>(accepted + 1, verified.size());
   if (!labels)
     return;
+  observed_[samples] += labels;
   const double decay = std::exp2(-static_cast<double>(labels) / kHalfLife);
   double &s = scale_[samples];
   s *= decay;

@@ -20,6 +20,7 @@ using splash::model::GlobalLookupIndex;
 using splash::model::LookupAcceptance;
 using splash::model::LookupAgreement;
 using splash::model::LookupIndex;
+using splash::model::ModelCacheSalt;
 using splash::test::rejects;
 using splash::test::require;
 
@@ -443,6 +444,7 @@ void outcomesOfCycles() {
 namespace {
 
 using CrossMatch = GlobalLookupIndex::CrossMatch;
+constexpr ModelCacheSalt kDefaultSalt{};
 
 std::vector<uint32_t> crossProposalsOf(const GlobalLookupIndex &index, CrossMatch match, uint32_t count) {
   const std::span<const uint32_t> proposals = index.proposals(match, count);
@@ -458,82 +460,167 @@ void globalLookupSentinelAndMinimumMatch() {
   require(index.capacity() == 128 && index.minimumMatch() == 5, "capacity or minimumMatch mismatch");
 
   // Session 1 appends 10..17; Session 2 appends 20..27. Sentinel must stand between them.
-  index.append(1, std::vector<uint32_t>{10, 11, 12, 13, 14, 15, 16, 17});
-  index.append(2, std::vector<uint32_t>{20, 21, 22, 23, 24, 25, 26, 27});
+  index.append(1, kDefaultSalt, std::vector<uint32_t>{10, 11, 12, 13, 14, 15, 16, 17});
+  index.append(2, kDefaultSalt, std::vector<uint32_t>{20, 21, 22, 23, 24, 25, 26, 27});
 
   // 4-token match is below kCrossMinimumMatch (5) and must not match.
-  require(index.matchTail(std::vector<uint32_t>{10, 11, 12, 13}, 3) == CrossMatch{},
+  require(index.matchTail(std::vector<uint32_t>{10, 11, 12, 13}, 3, kDefaultSalt) == CrossMatch{},
           "a 4-token suffix matched with kCrossMinimumMatch == 5");
-  // 5-token match from Session 1 succeeds for Session 3 and truncates before sentinel!
-  const CrossMatch m1 = index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 3);
+  // 5-token match from Session 1 succeeds for Session 3 and truncates before sentinel.
+  const CrossMatch m1 = index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 3, kDefaultSalt);
   require(m1.length == 5 && crossProposalsOf(index, m1, 16) == std::vector<uint32_t>{15, 16, 17},
           "5-token cross match did not find Session 1 or leaked past kBoundarySentinel");
 
-  // A query bridging the end of Session 1 and start of Session 2 must NOT match across the sentinel.
-  require(index.matchTail(std::vector<uint32_t>{15, 16, 17, 20, 21, 22}, 3) == CrossMatch{},
+  // A query bridging the end of Session 1 and start of Session 2 must not match across the sentinel.
+  require(index.matchTail(std::vector<uint32_t>{15, 16, 17, 20, 21, 22}, 3, kDefaultSalt) == CrossMatch{},
           "matchTail bridged across kBoundarySentinel");
   // A query matching the very end of Session 1 yields empty proposals (truncated at sentinel).
-  const CrossMatch atEnd = index.matchTail(std::vector<uint32_t>{13, 14, 15, 16, 17}, 3);
+  const CrossMatch atEnd = index.matchTail(std::vector<uint32_t>{13, 14, 15, 16, 17}, 3, kDefaultSalt);
   require(atEnd.length == 5 && index.proposals(atEnd, 8).empty(),
           "proposals at session boundary did not truncate before sentinel");
 
   // Non-contiguous append within the same session also inserts a sentinel and never bridges.
-  index.append(2, std::vector<uint32_t>{30, 31, 32, 33, 34}, /*contiguous=*/false);
-  require(index.matchTail(std::vector<uint32_t>{25, 26, 27, 30, 31}, 3) == CrossMatch{},
+  index.append(2, kDefaultSalt, std::vector<uint32_t>{30, 31, 32, 33, 34}, /*contiguous=*/false);
+  require(index.matchTail(std::vector<uint32_t>{25, 26, 27, 30, 31}, 3, kDefaultSalt) == CrossMatch{},
           "non-contiguous append bridged across sentinel");
-  const CrossMatch endOfFirst = index.matchTail(std::vector<uint32_t>{23, 24, 25, 26, 27}, 3);
+  const CrossMatch endOfFirst = index.matchTail(std::vector<uint32_t>{23, 24, 25, 26, 27}, 3, kDefaultSalt);
   require(endOfFirst.length == 5 && index.proposals(endOfFirst, 8).empty(),
           "non-contiguous append proposals leaked across sentinel");
+}
+
+void globalLookupTenantSaltIsolation() {
+  GlobalLookupIndex index(4096, 5);
+  constexpr ModelCacheSalt kTenantA{0x1111222233334444ULL, 0x5555666677778888ULL};
+  constexpr ModelCacheSalt kTenantB{0xaaaa1111bbbb2222ULL, 0xcccc3333dddd4444ULL};
+  constexpr ModelCacheSalt kPrivateOptOut{0xdeadbeefcafebabeULL, 0x0123456789abcdefULL};
+
+  // Default salt and Tenant A ingest overlapping prefixes with distinct continuations.
+  index.append(1, kDefaultSalt, std::vector<uint32_t>{10, 11, 12, 13, 14, 15, 1001, 1002});
+  index.append(2, kTenantA, std::vector<uint32_t>{10, 11, 12, 13, 14, 15, 2001, 2002});
+  // Same requestId switching from Tenant A to Tenant B must still insert a boundary sentinel.
+  index.append(2, kTenantB, std::vector<uint32_t>{30, 31, 32, 33, 34, 35, 3001, 3002});
+  // Private opt-out salt ingests its own tokens.
+  index.append(3, kPrivateOptOut, std::vector<uint32_t>{40, 41, 42, 43, 44, 45, 4001, 4002});
+
+  const std::vector<uint32_t> sharedTail{10, 11, 12, 13, 14, 15};
+  // Default salt only sees default salt's continuation.
+  const CrossMatch mDef = index.matchTail(sharedTail, 99, kDefaultSalt);
+  require(mDef.length == 6 && crossProposalsOf(index, mDef, 4) == std::vector<uint32_t>{1001, 1002},
+          "default salt did not stay isolated from Tenant A");
+  // Tenant A only sees Tenant A's continuation (and truncates before Tenant B's sentinel).
+  const CrossMatch mA = index.matchTail(sharedTail, 99, kTenantA);
+  require(mA.length == 6 && crossProposalsOf(index, mA, 8) == std::vector<uint32_t>{2001, 2002},
+          "Tenant A did not see its own continuation or leaked into Tenant B");
+  // Tenant B and private opt-out salt cannot match default or Tenant A tokens.
+  require(index.matchTail(sharedTail, 99, kTenantB) == CrossMatch{} &&
+              index.matchTail(sharedTail, 99, kPrivateOptOut) == CrossMatch{},
+          "unrelated salt matched another tenant's tokens");
+  // Default salt and Tenant A cannot see private opt-out tokens.
+  const std::vector<uint32_t> privateTail{40, 41, 42, 43, 44, 45};
+  require(index.matchTail(privateTail, 99, kDefaultSalt) == CrossMatch{} &&
+              index.matchTail(privateTail, 99, kTenantA) == CrossMatch{},
+          "private salt tokens leaked to another tenant");
+  // Two requests on the same salt share freely.
+  const CrossMatch mPrivSibling = index.matchTail(privateTail, 4, kPrivateOptOut);
+  require(mPrivSibling.length == 6 && crossProposalsOf(index, mPrivSibling, 4) == std::vector<uint32_t>{4001, 4002},
+          "sibling request on the same salt did not match");
 }
 
 void globalLookupSelfExclusionAndMultiScale() {
   GlobalLookupIndex index(4096, 5);
   // Session 1 writes suffix [100..105] followed by [901, 902].
-  index.append(1, std::vector<uint32_t>{100, 101, 102, 103, 104, 105, 901, 902});
-  // Session 2 writes the EXACT SAME suffix [100..105] MORE RECENTLY followed by [801, 802].
-  index.append(2, std::vector<uint32_t>{100, 101, 102, 103, 104, 105, 801, 802});
+  index.append(1, kDefaultSalt, std::vector<uint32_t>{100, 101, 102, 103, 104, 105, 901, 902});
+  // Session 2 writes the exact same suffix [100..105] more recently followed by [801, 802].
+  index.append(2, kDefaultSalt, std::vector<uint32_t>{100, 101, 102, 103, 104, 105, 801, 802});
 
-  // Session 2 queries with excludeRequestId == 2: MUST skip its own occurrence and find Session 1's!
+  // Session 2 queries with excludeRequestId == 2: must skip its own occurrence and find Session 1's.
   const std::vector<uint32_t> query{100, 101, 102, 103, 104, 105};
-  const CrossMatch forTwo = index.matchTail(query, 2);
+  const CrossMatch forTwo = index.matchTail(query, 2, kDefaultSalt);
   require(forTwo.length == 6 && crossProposalsOf(index, forTwo, 4) == std::vector<uint32_t>{901, 902},
           "excludeRequestId did not fall back to another session's earlier occurrence");
 
-  // Session 1 queries with excludeRequestId == 1: MUST find Session 2's occurrence!
-  const CrossMatch forOne = index.matchTail(query, 1);
+  // Session 1 queries with excludeRequestId == 1: must find Session 2's occurrence.
+  const CrossMatch forOne = index.matchTail(query, 1, kDefaultSalt);
   require(forOne.length == 6 && crossProposalsOf(index, forOne, 4) == std::vector<uint32_t>{801, 802},
           "excludeRequestId == 1 did not find Session 2");
 
   // Session 3 (excludeRequestId == 3) or excludeRequestId == 0 gets the latest (Session 2).
-  const CrossMatch forThree = index.matchTail(query, 3);
-  const CrossMatch forAny = index.matchTail(query, 0);
+  const CrossMatch forThree = index.matchTail(query, 3, kDefaultSalt);
+  const CrossMatch forAny = index.matchTail(query, 0, kDefaultSalt);
   require(forThree == forOne && forAny == forOne, "most recent occurrence did not win for another session");
 
-  // 4-way distinct-session preservation: Session 2 repeats the same 5-gram 20 times; Session 1 stays resident!
+  // 4-way distinct-session preservation: Session 2 repeats the same 5-gram 20 times; Session 1 stays resident.
   for (int i = 0; i < 20; ++i)
-    index.append(2, std::vector<uint32_t>{100, 101, 102, 103, 104, 105, static_cast<uint32_t>(810 + i)}, false);
-  const CrossMatch stillSession1 = index.matchTail(query, 2);
+    index.append(2, kDefaultSalt,
+                 std::vector<uint32_t>{100, 101, 102, 103, 104, 105, static_cast<uint32_t>(810 + i)}, false);
+  const CrossMatch stillSession1 = index.matchTail(query, 2, kDefaultSalt);
   require(stillSession1.length == 6 && crossProposalsOf(index, stillSession1, 4) == std::vector<uint32_t>{901, 902},
           "repetitive session evicted sibling session from 4-way bucket");
 
-  // 12-gram table preservation: Session 1 writes a 16-token sequence; 8 distinct other sessions then overwrite
-  // ONLY its trailing 5-gram in table5_ (with different 12-gram prefixes). Session 99 querying the 16-token
-  // sequence MUST still recover the full 16-token match via table12_!
+  // 12-gram preservation: Session 1 writes a 16-token sequence; 8 distinct other sessions then overwrite
+  // its trailing 5-gram in the 5-gram table. Session 99 querying the 16-token sequence still recovers it.
   std::vector<uint32_t> longSeq{500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515};
   std::vector<uint32_t> longWithCont = longSeq;
   longWithCont.insert(longWithCont.end(), {777, 778, 779});
-  index.append(1, longWithCont, false);
+  index.append(1, kDefaultSalt, longWithCont, false);
   for (uint64_t r = 10; r < 18; ++r) {
-    // Same trailing 5-gram [511..515] but different preceding tokens, crowding out all 4 ways of table5_.
-    index.append(r, std::vector<uint32_t>{static_cast<uint32_t>(9000 + r), 511, 512, 513, 514, 515, 666}, false);
+    index.append(r, kDefaultSalt,
+                 std::vector<uint32_t>{static_cast<uint32_t>(9000 + r), 511, 512, 513, 514, 515, 666}, false);
   }
-  const CrossMatch via12g = index.matchTail(longSeq, 99);
+  const CrossMatch via12g = index.matchTail(longSeq, 99, kDefaultSalt);
   require(via12g.length == 16 && crossProposalsOf(index, via12g, 4) == std::vector<uint32_t>{777, 778, 779},
           "12-gram table did not preserve long match after 5-gram bucket saturation");
 }
 
+void globalLookupContinuationCursor() {
+  GlobalLookupIndex index(512, 5);
+  constexpr ModelCacheSalt kSalt{7, 11};
+  std::vector<uint32_t> block(30);
+  for (uint32_t i = 0; i < 30; ++i)
+    block[i] = 2000 + i;
+  index.append(1, kSalt, block);
+  const uint64_t gen = index.generation();
+
+  // Initial 6-token match via matchTail arms the cursor at block[5].
+  const CrossMatch m0 = index.matchTail(std::span(block).first(6), 2, kSalt);
+  require(m0.length == 6 && crossProposalsOf(index, m0, 4) == std::vector<uint32_t>{2006, 2007, 2008, 2009},
+          "initial match before cursor advancement failed");
+
+  // Saturate downstream 5-gram and 12-gram buckets with 10 other sessions.
+  for (uint64_t r = 10; r < 20; ++r) {
+    std::vector<uint32_t> noise(block.begin(), block.begin() + 18);
+    noise.push_back(static_cast<uint32_t>(9000 + r));
+    index.append(r, kSalt, noise, false);
+  }
+
+  // Cursor advances O(1) directly in the ring without relying on hash tables.
+  const CrossMatch m1 = index.advanceCursor(m0.end, m0.length, std::span(block).subspan(6, 5), kSalt, gen);
+  require(m1.length == 11 && m1.end == m0.end + 5 &&
+              crossProposalsOf(index, m1, 4) == std::vector<uint32_t>{2011, 2012, 2013, 2014},
+          "cursor did not advance cleanly across accepted continuation");
+  const CrossMatch m2 = index.advanceCursor(m1.end, m1.length, std::span(block).subspan(11, 10), kSalt, gen);
+  require(m2.length == 21 && m2.end == m1.end + 10 &&
+              crossProposalsOf(index, m2, 4) == std::vector<uint32_t>{2021, 2022, 2023, 2024},
+          "cursor did not chain a second consecutive step");
+
+  // Divergence, wrong salt, reaching boundary sentinel, or wrong generation all invalidate the cursor.
+  require(index.advanceCursor(m2.end, m2.length, std::vector<uint32_t>{2021, 9999}, kSalt, gen) == CrossMatch{},
+          "cursor did not invalidate on diverged token");
+  require(index.advanceCursor(m2.end, m2.length, std::span(block).subspan(21, 3), kDefaultSalt, gen) == CrossMatch{},
+          "cursor did not enforce tenant salt");
+  require(index.advanceCursor(m2.end, m2.length, std::span(block).subspan(21, 9), kSalt, gen) == CrossMatch{},
+          "cursor did not stop when reaching session sentinel with no continuation");
+  require(index.advanceCursor(m2.end, m2.length, std::span(block).subspan(21, 3), kSalt, gen + 1) == CrossMatch{},
+          "cursor did not reject stale generation");
+
+  // Reclaiming memory bumps generation and invalidates live cursors.
+  require(index.reclaimMemory() > 0 && index.generation() > gen, "reclaimMemory did not advance generation");
+  require(index.advanceCursor(m2.end, m2.length, std::span(block).subspan(21, 3), kSalt, gen) == CrossMatch{},
+          "cursor stayed valid after reclaimMemory");
+}
+
 void globalLookupRingWrapAndWarmOverlap() {
-  // Small ring of capacity 32 to test mirror-tail zero-copy proposals across wraparound boundary!
+  // Small ring of capacity 32 to test mirror-tail zero-copy proposals across wraparound boundary.
   GlobalLookupIndex index(32, 5);
   require(index.capacity() == 32, "capacity was not 32");
 
@@ -541,13 +628,13 @@ void globalLookupRingWrapAndWarmOverlap() {
   std::vector<uint32_t> pad(24);
   for (uint32_t i = 0; i < 24; ++i)
     pad[i] = 100 + i;
-  index.append(1, pad);
+  index.append(1, kDefaultSalt, pad);
 
   // Write Session 2's 12 tokens starting at pos 26 (sentinel at 25):
-  // tokens 200..205 sit at indices 26..31, continuation 206..211 wraps around to indices 0..5!
+  // tokens 200..205 sit at indices 26..31, continuation 206..211 wraps around to indices 0..5.
   std::vector<uint32_t> wrapping{200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211};
-  index.append(2, wrapping);
-  const CrossMatch wrapped = index.matchTail(std::vector<uint32_t>{200, 201, 202, 203, 204, 205}, 3);
+  index.append(2, kDefaultSalt, wrapping);
+  const CrossMatch wrapped = index.matchTail(std::vector<uint32_t>{200, 201, 202, 203, 204, 205}, 3, kDefaultSalt);
   require(wrapped.length == 6 &&
               crossProposalsOf(index, wrapped, 10) == std::vector<uint32_t>{206, 207, 208, 209, 210, 211},
           "mirror tail did not deliver contiguous proposals across ring wraparound");
@@ -556,8 +643,8 @@ void globalLookupRingWrapAndWarmOverlap() {
   std::vector<uint32_t> flush(32);
   for (uint32_t i = 0; i < 32; ++i)
     flush[i] = 400 + i;
-  index.append(4, flush);
-  require(index.matchTail(std::vector<uint32_t>{200, 201, 202, 203, 204, 205}, 3) == CrossMatch{},
+  index.append(4, kDefaultSalt, flush);
+  require(index.matchTail(std::vector<uint32_t>{200, 201, 202, 203, 204, 205}, 3, kDefaultSalt) == CrossMatch{},
           "overwritten ring entry still matched after wraparound eviction");
   require(index.proposals(wrapped, 8).empty(), "stale CrossMatch still returned proposals after eviction");
 
@@ -569,15 +656,17 @@ void globalLookupRingWrapAndWarmOverlap() {
     prompt[i] = 1000 + i;
   const uint32_t restoredTokens = 100;
   const uint32_t overlapStart = restoredTokens - GlobalLookupIndex::kLongestMatch;
-  warmIndex.append(10, std::span(prompt).subspan(overlapStart), /*contiguous=*/false);
-  const CrossMatch crossing = warmIndex.matchTail(std::vector<uint32_t>{1097, 1098, 1099, 1100, 1101, 1102}, 11);
-  require(crossing.length == 6 && crossProposalsOf(warmIndex, crossing, 4) == std::vector<uint32_t>{1103, 1104, 1105, 1106},
+  warmIndex.append(10, kDefaultSalt, std::span(prompt).subspan(overlapStart), /*contiguous=*/false);
+  const CrossMatch crossing =
+      warmIndex.matchTail(std::vector<uint32_t>{1097, 1098, 1099, 1100, 1101, 1102}, 11, kDefaultSalt);
+  require(crossing.length == 6 &&
+              crossProposalsOf(warmIndex, crossing, 4) == std::vector<uint32_t>{1103, 1104, 1105, 1106},
           "warm restoredTokens overlap did not preserve boundary continuity");
-  require(warmIndex.matchTail(std::vector<uint32_t>{1000, 1001, 1002, 1003, 1004}, 11) == CrossMatch{},
+  require(warmIndex.matchTail(std::vector<uint32_t>{1000, 1001, 1002, 1003, 1004}, 11, kDefaultSalt) == CrossMatch{},
           "cached prefix before overlap window was unexpectedly ingested");
 }
 
-void crossPriorAndLazyDecayEquivalence() {
+void crossPriorLazyDecayAndSampledWarmup() {
   const auto &localTable = LookupAcceptance::kPrior;
   const auto &crossTable = LookupAcceptance::kCrossPrior;
   const auto unknown = static_cast<uint32_t>(LookupAgreement::Unknown);
@@ -608,16 +697,28 @@ void crossPriorAndLazyDecayEquivalence() {
               local.rate(kGreedy, 5, 0, LookupAgreement::Unknown) == localTable[1][0][unknown],
           "LookupAcceptance constructor did not select requested prior");
 
+  // Sampled warmup guard tracks observed labels separately for greedy vs. sampled lanes.
+  require(cross.observedLabels(kGreedy) == 0 && cross.observedLabels(kSampled) == 0,
+          "fresh LookupAcceptance reported nonzero observed labels");
   const std::array<LookupAgreement, 4> acceptedChain{LookupAgreement::Top, LookupAgreement::Top,
                                                      LookupAgreement::Candidate, LookupAgreement::Unknown};
   for (int i = 0; i < 80; ++i)
     cross.observe(kGreedy, 6, acceptedChain, 4);
+  require(cross.observedLabels(kGreedy) == 320 && cross.observedLabels(kSampled) == 0,
+          "greedy observations leaked into sampled warmup label count");
   require(cross.rate(kGreedy, 6, 0, LookupAgreement::Unknown) > 0.90F &&
               local.rate(kGreedy, 6, 0, LookupAgreement::Unknown) == localTable[1][0][unknown],
           "crossLookupAcceptance did not converge online independently of local");
+  // Three 4-label sampled cycles (12 < 16) stay below warmup; fourth cycle (16) clears it.
+  for (int i = 0; i < 3; ++i)
+    cross.observe(kSampled, 6, acceptedChain, 4);
+  require(cross.observedLabels(kSampled) < LookupAcceptance::kSampledWarmupLabels,
+          "sampled warmup threshold cleared too early");
+  cross.observe(kSampled, 6, acceptedChain, 4);
+  require(cross.observedLabels(kSampled) == LookupAcceptance::kSampledWarmupLabels,
+          "sampled warmup threshold did not clear at 16 labels");
 
-  // V4c: Verify lazy scalar decay matches eager 144-cell decay to < 1e-6 across 100,000 updates
-  // (crossing multiple scale_ < 1e-6 renormalizations).
+  // Verify lazy scalar decay matches eager 144-cell decay to < 1e-6 across 100,000 updates.
   struct EagerCount final {
     double accepted = 0.0;
     double labels = 0.0;
@@ -686,53 +787,53 @@ void globalLookupReclamationAndAutoSizing() {
           "empty GlobalLookupIndex allocated eagerly or reclaimed nonzero bytes");
 
   std::vector<uint32_t> s1{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
-  index.append(1, s1);
+  index.append(1, kDefaultSalt, s1);
   const uint64_t expectedBytes =
       (1024ULL + GlobalLookupIndex::kMirrorTail) * sizeof(uint32_t) + 1024ULL * 4 * 8 + 512ULL * 2 * 8;
   require(index.approximateHostBytes() == expectedBytes && index.liveTokens() == 12,
           "allocated host bytes did not match 44 B/tok + mirror tail");
-  require(index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2).length == 5,
+  require(index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2, kDefaultSalt).length == 5,
           "match failed before reclamation");
 
   const uint64_t freed = index.reclaimMemory();
   require(freed == expectedBytes && index.approximateHostBytes() == 0 && index.liveTokens() == 0 &&
               index.reclaimMemory() == 0,
           "reclaimMemory did not release backing buffers cleanly and idempotently");
-  require(index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2) == CrossMatch{},
+  require(index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2, kDefaultSalt) == CrossMatch{},
           "reclaimed index still returned a match");
 
   // Re-appending after reclamation lazily re-allocates and resumes matching cleanly.
-  index.append(1, s1);
+  index.append(1, kDefaultSalt, s1);
   require(index.approximateHostBytes() == expectedBytes &&
-              index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2).length == 5,
+              index.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2, kDefaultSalt).length == 5,
           "index did not recover cleanly after reclaimMemory");
 
-  // 2. CrossLookupConfig::resolveTokens with 44 B/tok and power-of-two rounding.
+  // 2. CrossLookupConfig::resolveTokens derived from planned context + elastic headroom (1/32 cap).
   using Config = splash::model::CrossLookupConfig;
   constexpr uint64_t kGiB = 1024ULL * 1024 * 1024;
   const Config autoCfg{.mode = Config::Mode::Auto};
   const Config offCfg{.mode = Config::Mode::Off, .totalTokens = 524288};
 
-  require(offCfg.resolveTokens(4, 262144, 34 * kGiB) == 0, "Mode::Off did not resolve to 0");
-  // 34 GiB / 4 lanes / 262K context -> 2,097,152 tokens (88.0 MiB max, < 2% of 34 GiB).
-  require(autoCfg.resolveTokens(4, 262144, 34 * kGiB) == 2'097'152U &&
+  require(offCfg.resolveTokens(4, 262144, 12 * kGiB) == 0, "Mode::Off did not resolve to 0");
+  // 12 GiB elastic headroom / 4 lanes / 262K planned context -> 2,097,152 tokens (88.0 MiB max).
+  require(autoCfg.resolveTokens(4, 262144, 12 * kGiB) == 2'097'152U &&
               Config::hostBytesFor(2'097'152U) == 2'097'152ULL * 44,
-          "34GB/4-lane/262K auto derivation did not produce 2M tokens @ 44 B/tok");
-  // 16 GiB / 1 lane / 32K context -> 65,536 tokens.
-  require(autoCfg.resolveTokens(1, 32768, 16 * kGiB) == 65'536U,
-          "16GB/1-lane/32K auto derivation did not produce 65536 tokens");
-  // 16 GiB / 1 lane / 8K context -> clamped up to auto floor 65,536.
-  require(autoCfg.resolveTokens(1, 8192, 16 * kGiB) == 65'536U,
-          "16GB/1-lane/8K auto derivation did not clamp to 65536 floor");
-  // 128 GiB / 16 lanes / 262K context -> clamped to 4,194,304 ceiling (176.0 MiB).
-  require(autoCfg.resolveTokens(16, 262144, 128 * kGiB) == 4'194'304U,
-          "128GB/16-lane/262K auto derivation did not clamp to 4M ceiling");
-  // Tight 128 MiB budget -> (128 MiB / 50) / 44 = 61,008 < 65,536 -> auto-disables (0).
-  require(autoCfg.resolveTokens(4, 262144, 128ULL * 1024 * 1024) == 0,
-          "ultra-tight memory budget did not auto-disable cross-lookup");
-  // Medium 2 GiB budget / 4 lanes / 262K -> capped by 2% of 2 GiB (976,128 -> bit_floor = 524,288).
-  require(autoCfg.resolveTokens(4, 262144, 2 * kGiB) == 524'288U,
-          "2GB budget did not cap auto tokens to power-of-two within 2% of memory");
+          "4-lane/262K auto derivation did not produce 2M tokens @ 44 B/tok");
+  // 2 GiB headroom / 1 lane / 32K planned context -> 65,536 tokens.
+  require(autoCfg.resolveTokens(1, 32768, 2 * kGiB) == 65'536U,
+          "1-lane/32K auto derivation did not produce 65536 tokens");
+  // 1 GiB headroom / 4 lanes / 262K context -> capped by 1/32 headroom (762,615 -> bit_floor = 524,288).
+  require(autoCfg.resolveTokens(4, 262144, 1 * kGiB) == 524'288U,
+          "1 GiB headroom did not cap auto tokens to 1/32 elastic headroom");
+  // 80 GiB headroom / 16 lanes / 262K context -> 8,388,608 tokens.
+  require(autoCfg.resolveTokens(16, 262144, 80 * kGiB) == 8'388'608U,
+          "16-lane/262K auto derivation did not scale to 8M tokens");
+  // 128 GiB headroom / 64 lanes / 262K context -> clamped to kMaximumTokens (16M).
+  require(autoCfg.resolveTokens(64, 262144, 128 * kGiB) == Config::kMaximumTokens,
+          "64-lane auto derivation did not clamp to kMaximumTokens");
+  // Ultra-tight 1 MiB headroom (< 32 * prefillTokenBudget * 44 B) -> auto-disables (0).
+  require(autoCfg.resolveTokens(4, 262144, 1ULL * 1024 * 1024) == 0,
+          "ultra-tight elastic headroom did not auto-disable cross-lookup");
   // Explicit Mode::Tokens clamps and rounds down to power of two.
   require(Config{.mode = Config::Mode::Tokens, .totalTokens = 1001}.resolveTokens(1, 4096, 1 * kGiB) == 512 &&
               Config{.mode = Config::Mode::Tokens, .totalTokens = 524288}.resolveTokens(1, 4096, 1 * kGiB) == 524288 &&
@@ -761,9 +862,11 @@ int main(int argc, char **argv) {
     greedyAndSampledLanesCountApart();
     outcomesOfCycles();
     globalLookupSentinelAndMinimumMatch();
+    globalLookupTenantSaltIsolation();
     globalLookupSelfExclusionAndMultiScale();
+    globalLookupContinuationCursor();
     globalLookupRingWrapAndWarmOverlap();
-    crossPriorAndLazyDecayEquivalence();
+    crossPriorLazyDecayAndSampledWarmup();
     globalLookupReclamationAndAutoSizing();
   } catch (const std::exception &error) {
     std::cerr << "lookup_proposals_test: FAIL: " << error.what() << '\n';

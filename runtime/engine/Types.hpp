@@ -92,7 +92,8 @@ struct EngineRequest final {
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
             maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+            flags,        thinkingBudget ? &*thinkingBudget : nullptr,
+            0,            {cacheSalt.lo, cacheSalt.hi}};
   }
 };
 

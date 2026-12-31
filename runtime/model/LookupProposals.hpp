@@ -94,9 +94,9 @@ public:
     return uint64_t{totalTokens} * kGlobalLookupTokenBytes;
   }
 
-  // Appends tokens belonging to `requestId`. Emits `kBoundarySentinel` whenever `requestId` changes
-  // or `contiguous` is false.
-  void append(uint64_t requestId, std::span<const uint32_t> tokens, bool contiguous = true);
+  // Appends tokens belonging to `requestId` under tenant `salt`. Emits `kBoundarySentinel` whenever
+  // `requestId` or `salt` changes or `contiguous` is false.
+  void append(uint64_t requestId, ModelCacheSalt salt, std::span<const uint32_t> tokens, bool contiguous = true);
   void appendBoundary();
   void clear() noexcept;
 
@@ -105,16 +105,22 @@ public:
   // Releases ring and hash table backing memory under aggressive memory pressure; returns bytes freed (0 if empty).
   uint64_t reclaimMemory() noexcept;
 
-  // Read-only O(1) multi-scale probe (12-gram then 5-gram), skipping positions owned by `excludeRequestId`
-  // (pass 0 to allow any request). Requires at least `minimumMatch_` matching tokens.
-  [[nodiscard]] CrossMatch matchTail(std::span<const uint32_t> tail,
-                                     uint64_t excludeRequestId = 0) const noexcept;
+  // Read-only O(1) multi-scale probe (12-gram then 5-gram) scoped to `salt`, skipping positions owned by
+  // `excludeRequestId` (pass 0 to allow any request). Requires at least `minimumMatch_` matching tokens.
+  [[nodiscard]] CrossMatch matchTail(std::span<const uint32_t> tail, uint64_t excludeRequestId = 0,
+                                     ModelCacheSalt salt = {}) const noexcept;
+  // O(1) continuation cursor check: advances `prevEnd` by `newlyCommitted` without hash probes when the ring
+  // still holds those exact tokens under `salt` with a valid continuation and matching `expectedGeneration`.
+  [[nodiscard]] CrossMatch advanceCursor(uint32_t prevEnd, uint32_t prevLength,
+                                         std::span<const uint32_t> newlyCommitted, ModelCacheSalt salt,
+                                         uint64_t expectedGeneration) const noexcept;
   // Up to `count` tokens that followed `match`, truncated before `kBoundarySentinel` or live ring head.
   [[nodiscard]] std::span<const uint32_t> proposals(CrossMatch match, uint32_t count) const noexcept;
 
   [[nodiscard]] uint32_t capacity() const noexcept { return cap_; }
   [[nodiscard]] uint32_t totalTokens() const noexcept { return cap_; }
   [[nodiscard]] uint32_t minimumMatch() const noexcept { return minimumMatch_; }
+  [[nodiscard]] uint64_t generation() const noexcept { return generation_; }
   [[nodiscard]] uint64_t liveTokens() const noexcept {
     return ring_.empty() || head_ <= 1 ? 0 : std::min<uint64_t>(head_ - 1, cap_);
   }
@@ -126,9 +132,18 @@ private:
     uint16_t tagHash = 0;    // 16-bit n-gram hash fingerprint to reject bucket collisions before reading ring
   };
   static_assert(sizeof(Slot) == 8);
+  static_assert(sizeof(uint32_t) + kWays5 * sizeof(Slot) + (kWays12 * sizeof(Slot)) / 2 == kGlobalLookupTokenBytes,
+                "kGlobalLookupTokenBytes must equal the exact per-token ring and hash table footprint");
+
+  struct SaltSpan final {
+    uint32_t startPos = 0;
+    ModelCacheSalt salt{};
+  };
 
   void ensureAllocated();
   void resetContents() noexcept;
+  void pruneSaltSpans() noexcept;
+  [[nodiscard]] ModelCacheSalt saltOf(uint32_t absPos) const noexcept;
   void writeRing(uint32_t idx, uint32_t tok) noexcept {
     ring_[idx] = tok;
     if (idx < mirror_)
@@ -148,10 +163,14 @@ private:
   std::vector<uint32_t> ring_;
   std::vector<Slot> table5_;
   std::vector<Slot> table12_;
+  std::vector<SaltSpan> saltSpans_;
   // 0 is reserved for empty slots; live positions start at 1.
   uint64_t head_ = 1;
+  // Bumped on reclaim/rebase so per-lane continuation cursors invalidate in O(1).
+  uint64_t generation_ = 1;
   uint32_t runLength_ = 0;
   uint64_t lastRequestId_ = 0;
+  ModelCacheSalt lastSalt_{};
 };
 
 // How a lookup token compares with the draft's candidates at its depth.
@@ -256,6 +275,8 @@ public:
   static constexpr double kHalfLife = 4096.0;
   // A copy that fills a cycle at this chance runs without the draft, whose step costs more than it adds.
   static constexpr float kSure = 0.9F;
+  // Minimum sampled labels before a cross-session copy may skip running the draft model.
+  static constexpr uint64_t kSampledWarmupLabels = 16;
 
   explicit LookupAcceptance(const Table &prior = kPrior) noexcept : prior_(&prior) {}
 
@@ -269,6 +290,8 @@ public:
   // Whether a lane that may retain `rows` rows needs the draft beside a chain of `chances`. Its anchor alone needs it
   // too, unless a sure token follows: the draft's chances size the next step.
   [[nodiscard]] static bool needsDraft(std::span<const float> chances, uint32_t rows);
+  // Total verified labels observed on greedy (`false`) or sampled (`true`) lanes.
+  [[nodiscard]] uint64_t observedLabels(bool samples) const noexcept { return observed_[samples]; }
   // `verified` in depth order; `accepted`: how many before the first rejection, past which tokens are no labels.
   void observe(bool samples, uint32_t length, std::span<const LookupAgreement> verified, uint32_t accepted);
 
@@ -282,6 +305,7 @@ private:
   // The greedy lanes', then the sampled lanes', with lazy per-polarity decay scales.
   std::array<Counts, 2> counts_{};
   std::array<double, 2> scale_{1.0, 1.0};
+  std::array<uint64_t, 2> observed_{};
 };
 
 // `candidates` holds SPLASH_DRAFT_CANDIDATES per proposal position, most likely first.

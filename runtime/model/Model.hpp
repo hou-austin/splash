@@ -38,6 +38,14 @@ struct PrefillFfnBuffers;
 
 namespace model {
 class KvPageSources;
+
+// 128-bit tenant isolation key carried from engine requests into shared host caches.
+struct ModelCacheSalt final {
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+
+  bool operator==(const ModelCacheSalt &) const = default;
+};
 } // namespace model
 
 enum class WorkKind : uint8_t { Prefill, Decode };
@@ -163,6 +171,8 @@ struct ModelRequest final {
   const ThinkingBudget *thinkingBudget = nullptr;
   // Prompt tokens taken from a cached state. Every image whose pixels the request omits must end within them.
   uint32_t restoredTokens = 0;
+  // Requests with different salts never share cross-session lookup state.
+  model::ModelCacheSalt cacheSalt{};
 };
 
 // An image, or a video's group of two frames, as the run of tokens it fills: a placeholder per merged patch group, and
@@ -716,18 +726,17 @@ inline constexpr uint64_t kPipelineReserveBytes = 256ULL << 20;
 inline constexpr uint64_t kRuntimeOverheadReserveBytes = 512ULL << 20;
 // An upper bound of the lookup index's host bytes per token, with room for its vectors to reallocate.
 inline constexpr uint64_t kLookupIndexTokenBytes = 89;
-// Flat circular ring (4 B) + 4-way 5-gram table (32 B) + 2-way 12-gram table at cap/2 (8 B) = 44 B/token.
+// Exact bytes per ring token: 4-byte token + 4x8-byte 5-gram ways + half-density 2x8-byte 12-gram ways.
 inline constexpr uint64_t kGlobalLookupTokenBytes = 44;
 
-// Cross-session prompt lookup (flat circular ring + multi-scale direct-mapped hash tables shared across requests).
+// Cross-session prompt lookup configuration for the shared circular ring index.
 struct CrossLookupConfig final {
   enum class Mode : uint8_t { Auto, Off, Tokens };
 
   static constexpr uint32_t kMinimumTokens = 2;
-  static constexpr uint32_t kMaximumTokens = 16U * 1024U * 1024U;
-  static constexpr uint32_t kAutoMinTokens = 65536;
-  static constexpr uint32_t kAutoMaxTokens = 4194304;
-  static constexpr uint32_t kAutoContextCap = 262144;
+  static constexpr uint32_t kMaximumTokens = 16U << 20;
+  // Same 1/32 elastic-headroom cap as ModelMemoryPlan::joinedPart so automatic sizing never crowds KV.
+  static constexpr uint32_t kAutoHeadroomPart = 32;
   static constexpr uint32_t kDefaultMinimumMatch = 5;
 
   Mode mode = Mode::Off;
@@ -746,31 +755,29 @@ struct CrossLookupConfig final {
     return enabled() ? hostBytesFor(totalTokens) : 0;
   }
 
-  // Derives the power-of-two ring token capacity for `config` given concurrency, context and hard memory budget.
-  // Returns 0 when disabled or when an auto budget cannot fit the minimum 65,536 tokens within 2% of maxMemoryBytes.
+  // Power-of-two ring capacity for `config`. Auto targets two full contexts per lane, capped at
+  // 1/kAutoHeadroomPart of elastic headroom so it never shrinks planned KV or starves weights.
   [[nodiscard]] static constexpr uint32_t resolveTokens(const CrossLookupConfig &config, uint32_t lanes,
-                                                        uint64_t maxContext, uint64_t maxMemoryBytes) noexcept {
+                                                        uint64_t plannedContextTokens,
+                                                        uint64_t dynamicHeadroomBytes) noexcept {
     if (config.mode == Mode::Off)
       return 0;
     if (config.mode == Mode::Tokens) {
       if (config.totalTokens < kMinimumTokens)
         return 0;
-      const uint32_t clamped = std::clamp(config.totalTokens, kMinimumTokens, kMaximumTokens);
-      return std::bit_floor(clamped);
+      return std::bit_floor(std::clamp(config.totalTokens, kMinimumTokens, kMaximumTokens));
     }
-    const uint64_t maxByMemory = (maxMemoryBytes / 50ULL) / kGlobalLookupTokenBytes;
-    if (maxByMemory < kAutoMinTokens)
+    const uint64_t maxByHeadroom = (dynamicHeadroomBytes / kAutoHeadroomPart) / kGlobalLookupTokenBytes;
+    if (maxByHeadroom < ExecutionLimits::prefillTokenBudget || !lanes || !plannedContextTokens)
       return 0;
-    const uint64_t cappedContext = std::min<uint64_t>(maxContext, kAutoContextCap);
-    const uint64_t target = 2ULL * uint64_t{lanes} * cappedContext;
-    const uint64_t bounded = std::min(target, maxByMemory);
-    const uint64_t clamped = std::clamp<uint64_t>(bounded, kAutoMinTokens, kAutoMaxTokens);
-    return static_cast<uint32_t>(std::bit_floor(clamped));
+    const uint64_t target = 2ULL * uint64_t{lanes} * plannedContextTokens;
+    const uint64_t bounded = std::min({target, maxByHeadroom, uint64_t{kMaximumTokens}});
+    return static_cast<uint32_t>(std::bit_floor(bounded));
   }
 
-  [[nodiscard]] constexpr uint32_t resolveTokens(uint32_t lanes, uint64_t maxContext,
-                                                 uint64_t maxMemoryBytes) const noexcept {
-    return resolveTokens(*this, lanes, maxContext, maxMemoryBytes);
+  [[nodiscard]] constexpr uint32_t resolveTokens(uint32_t lanes, uint64_t plannedContextTokens,
+                                                 uint64_t dynamicHeadroomBytes) const noexcept {
+    return resolveTokens(*this, lanes, plannedContextTokens, dynamicHeadroomBytes);
   }
 
   bool operator==(const CrossLookupConfig &) const = default;
