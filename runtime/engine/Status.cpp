@@ -799,10 +799,10 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     if (executorTelemetry.crossLookupEnabled) {
       w.object("cross_lookup", [&] {
         w.field("total_tokens", executorTelemetry.crossLookupTotalTokens)
-            .field("active_tokens", executorTelemetry.crossLookupActiveTokens)
-            .field("previous_tokens", executorTelemetry.crossLookupPreviousTokens)
+            .field("ring_tokens", executorTelemetry.crossLookupRingTokens)
             .field("host_bytes", executorTelemetry.crossLookupHostBytes)
-            .field("reclaimed_epochs", executorTelemetry.crossLookupReclaimedEpochs)
+            .field("reclaimed", executorTelemetry.crossLookupReclaimedCount)
+            .field("skipped_thinking_tokens", executorTelemetry.crossLookupSkippedThinkingTokens)
             .field("cycles", executorTelemetry.crossLookupCycles)
             .field("proposed_tokens", executorTelemetry.crossLookupProposedTokens)
             .field("accepted_tokens", executorTelemetry.crossLookupAcceptedTokens)

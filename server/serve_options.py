@@ -1346,7 +1346,7 @@ SERVE_OPTIONS = (
             type=parse_cross_lookup,
             default=None,
             metavar="TOKENS",
-            help="cross-session prompt-lookup index capacity across two epochs, "
+            help="cross-session prompt-lookup circular ring capacity, "
             "e.g. 512K, 2M or 4M (K = 1024 tokens, M = 1000000 tokens), off to "
             "disable, or auto to size from concurrency, context and memory "
             "(up to 2%% of --max-memory, disabled under --verify-rows all; "

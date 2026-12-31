@@ -226,10 +226,13 @@ PROMETHEUS_SERIES = {
 
 # Rendered whenever the optional section is present in the native status.
 OPTIONAL_PROMETHEUS_SERIES = {
-    "splash_cross_lookup_active_tokens": ("cross_lookup", "active_tokens"),
-    "splash_cross_lookup_previous_tokens": ("cross_lookup", "previous_tokens"),
+    "splash_cross_lookup_ring_tokens": ("cross_lookup", "ring_tokens"),
     "splash_cross_lookup_host_bytes": ("cross_lookup", "host_bytes"),
-    "splash_cross_lookup_reclaimed_epochs_total": ("cross_lookup", "reclaimed_epochs"),
+    "splash_cross_lookup_reclaimed_total": ("cross_lookup", "reclaimed"),
+    "splash_cross_lookup_skipped_thinking_tokens_total": (
+        "cross_lookup",
+        "skipped_thinking_tokens",
+    ),
     "splash_cross_lookup_cycles_total": ("cross_lookup", "cycles"),
     "splash_cross_lookup_proposed_tokens_total": ("cross_lookup", "proposed_tokens"),
     "splash_cross_lookup_accepted_tokens_total": ("cross_lookup", "accepted_tokens"),

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -715,8 +716,10 @@ inline constexpr uint64_t kPipelineReserveBytes = 256ULL << 20;
 inline constexpr uint64_t kRuntimeOverheadReserveBytes = 512ULL << 20;
 // An upper bound of the lookup index's host bytes per token, with room for its vectors to reallocate.
 inline constexpr uint64_t kLookupIndexTokenBytes = 89;
+// Flat circular ring (4 B) + 4-way 5-gram table (32 B) + 2-way 12-gram table at cap/2 (8 B) = 44 B/token.
+inline constexpr uint64_t kGlobalLookupTokenBytes = 44;
 
-// Cross-session prompt lookup (2-epoch bounded reversed-suffix index shared across active requests).
+// Cross-session prompt lookup (flat circular ring + multi-scale direct-mapped hash tables shared across requests).
 struct CrossLookupConfig final {
   enum class Mode : uint8_t { Auto, Off, Tokens };
 
@@ -736,14 +739,14 @@ struct CrossLookupConfig final {
   }
 
   [[nodiscard]] static constexpr uint64_t hostBytesFor(uint32_t tokens) noexcept {
-    return uint64_t{tokens} * kLookupIndexTokenBytes;
+    return uint64_t{tokens} * kGlobalLookupTokenBytes;
   }
 
   [[nodiscard]] constexpr uint64_t hostBytes() const noexcept {
     return enabled() ? hostBytesFor(totalTokens) : 0;
   }
 
-  // Derives the total 2-epoch token capacity for `config` given concurrency, context and hard memory budget.
+  // Derives the power-of-two ring token capacity for `config` given concurrency, context and hard memory budget.
   // Returns 0 when disabled or when an auto budget cannot fit the minimum 65,536 tokens within 2% of maxMemoryBytes.
   [[nodiscard]] static constexpr uint32_t resolveTokens(const CrossLookupConfig &config, uint32_t lanes,
                                                         uint64_t maxContext, uint64_t maxMemoryBytes) noexcept {
@@ -753,16 +756,16 @@ struct CrossLookupConfig final {
       if (config.totalTokens < kMinimumTokens)
         return 0;
       const uint32_t clamped = std::clamp(config.totalTokens, kMinimumTokens, kMaximumTokens);
-      return clamped & ~uint32_t{1};
+      return std::bit_floor(clamped);
     }
-    const uint64_t maxByMemory = (maxMemoryBytes / 50ULL) / kLookupIndexTokenBytes;
+    const uint64_t maxByMemory = (maxMemoryBytes / 50ULL) / kGlobalLookupTokenBytes;
     if (maxByMemory < kAutoMinTokens)
       return 0;
     const uint64_t cappedContext = std::min<uint64_t>(maxContext, kAutoContextCap);
     const uint64_t target = 2ULL * uint64_t{lanes} * cappedContext;
     const uint64_t bounded = std::min(target, maxByMemory);
     const uint64_t clamped = std::clamp<uint64_t>(bounded, kAutoMinTokens, kAutoMaxTokens);
-    return static_cast<uint32_t>(clamped) & ~uint32_t{1};
+    return static_cast<uint32_t>(std::bit_floor(clamped));
   }
 
   [[nodiscard]] constexpr uint32_t resolveTokens(uint32_t lanes, uint64_t maxContext,
@@ -812,10 +815,10 @@ struct ModelTelemetry final {
   // Cross-session prompt lookup configuration and counters.
   bool crossLookupEnabled = false;
   uint32_t crossLookupTotalTokens = 0;
-  uint64_t crossLookupActiveTokens = 0;
-  uint64_t crossLookupPreviousTokens = 0;
+  uint64_t crossLookupRingTokens = 0;
   uint64_t crossLookupHostBytes = 0;
-  uint64_t crossLookupReclaimedEpochs = 0;
+  uint64_t crossLookupReclaimedCount = 0;
+  uint64_t crossLookupSkippedThinkingTokens = 0;
   uint64_t crossLookupCycles = 0;
   uint64_t crossLookupProposedTokens = 0;
   uint64_t crossLookupAcceptedTokens = 0;

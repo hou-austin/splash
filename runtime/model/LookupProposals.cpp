@@ -11,6 +11,40 @@ namespace {
 // Slots, 2 KB a request.
 constexpr size_t kInitialSlots = 256;
 
+// Rebase the circular ring before 32-bit `absPos` can ever wrap past UINT32_MAX.
+constexpr uint64_t kRingRebaseHead = 0xFFFF'0000ULL;
+
+constexpr std::array<uint64_t, 12> kNgramMults = {
+    0x9e3779b97f4a7c15ULL, 0xbf58476d1ce4e5b9ULL, 0x94d049bb133111ebULL, 0xd6e8feb86659fd93ULL,
+    0xa0761d6478bd642fULL, 0xe7037ed1a0b428dbULL, 0x8ebc6af09c88c6e3ULL, 0x589965cc75374cc3ULL,
+    0x1d8e4e27c47d124fULL, 0xeb44accab455d165ULL, 0xf1357aea2e62a9c5ULL, 0xc4ceb9fe1a85ec53ULL,
+};
+
+[[nodiscard]] inline uint64_t mix64(uint64_t x) noexcept {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+[[nodiscard]] inline uint64_t hash5(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, uint32_t t4) noexcept {
+  uint64_t h = uint64_t{t0} * kNgramMults[0];
+  h ^= uint64_t{t1} * kNgramMults[1];
+  h ^= uint64_t{t2} * kNgramMults[2];
+  h ^= uint64_t{t3} * kNgramMults[3];
+  h ^= uint64_t{t4} * kNgramMults[4];
+  return mix64(h);
+}
+
+[[nodiscard]] inline uint16_t makeSessionTag(uint64_t requestId) noexcept {
+  if (!requestId)
+    return 0;
+  const uint64_t h = mix64(requestId);
+  const auto tag = static_cast<uint16_t>((h ^ (h >> 16) ^ (h >> 32)) & 0xFFFFU);
+  return tag ? tag : uint16_t{1};
+}
+
 } // namespace
 
 LookupIndex::LookupIndex() : nodes_(1), table_(kInitialSlots) {}
@@ -112,373 +146,248 @@ std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept 
   return std::span(tokens_).subspan(begin, std::min<size_t>(count, tokens_.size() - begin));
 }
 
-void GlobalLookupIndex::Epoch::reset() noexcept {
-  std::vector<uint32_t>().swap(tokens_);
-  std::vector<Node>().swap(nodes_);
-  std::vector<Edge>().swap(table_);
-  std::vector<Span>().swap(spans_);
-  occupied_ = 0;
+GlobalLookupIndex::GlobalLookupIndex(uint32_t totalTokens, uint32_t minimumMatch)
+    : cap_(totalTokens >= 2 ? std::bit_floor(totalTokens) : 0),
+      mask_(cap_ ? cap_ - 1 : 0),
+      mirror_(std::min<uint32_t>(cap_, kMirrorTail)),
+      buckets5_(cap_),
+      mask5_(buckets5_ ? buckets5_ - 1 : 0),
+      buckets12_(cap_ / 2),
+      mask12_(buckets12_ ? buckets12_ - 1 : 0),
+      minimumMatch_(std::clamp(minimumMatch, kCrossMinimumMatch, kLongestMatch)) {}
+
+void GlobalLookupIndex::ensureAllocated() {
+  if (!ring_.empty() || !cap_)
+    return;
+  ring_.assign(size_t{cap_} + mirror_, kBoundarySentinel);
+  table5_.assign(size_t{buckets5_} * kWays5, Slot{});
+  table12_.assign(size_t{buckets12_} * kWays12, Slot{});
+}
+
+void GlobalLookupIndex::resetContents() noexcept {
+  std::ranges::fill(ring_, kBoundarySentinel);
+  std::ranges::fill(table5_, Slot{});
+  std::ranges::fill(table12_, Slot{});
+  head_ = 1;
   runLength_ = 0;
   lastRequestId_ = 0;
 }
 
-uint64_t GlobalLookupIndex::Epoch::approximateHostBytes() const noexcept {
-  if (tokens_.empty())
-    return 0;
-  return uint64_t{tokens_.size()} * sizeof(uint32_t) +
-         uint64_t{nodes_.size()} * sizeof(Node) +
-         uint64_t{table_.size()} * sizeof(Edge) +
-         uint64_t{spans_.size()} * sizeof(Span);
-}
+template <uint32_t Ways>
+void GlobalLookupIndex::insertSlot(Slot *bucket, uint32_t pos, uint16_t sTag, uint16_t tHash) noexcept {
+  uint32_t oldestAll = 0;
+  uint32_t oldestAllPos = std::numeric_limits<uint32_t>::max();
+  uint32_t oldestSame = 0;
+  uint32_t oldestSamePos = std::numeric_limits<uint32_t>::max();
+  uint32_t sameCount = 0;
 
-uint64_t GlobalLookupIndex::Epoch::ownerOf(uint32_t pos) const noexcept {
-  const auto it = std::upper_bound(spans_.begin(), spans_.end(), pos,
-                                   [](uint32_t p, const Span &s) { return p < s.startPos; });
-  return it == spans_.begin() ? 0 : std::prev(it)->requestId;
-}
-
-uint32_t GlobalLookupIndex::Epoch::bestPosIn(uint32_t child, uint64_t excludeRequestId) const noexcept {
-  if (child & kLeaf) {
-    const uint32_t pos = child ^ kLeaf;
-    return (!excludeRequestId || ownerOf(pos) != excludeRequestId) ? pos : kNoPos;
+  for (uint32_t w = 0; w < Ways; ++w) {
+    const Slot &s = bucket[w];
+    // Update same-session + same-ngram in place so repetitive loops cannot crowd out sibling sessions.
+    if (s.absPos && s.tagHash == tHash && s.sessionTag == sTag) {
+      bucket[w] = {pos, sTag, tHash};
+      return;
+    }
+    // Prefer empty or expired slot immediately.
+    if (!s.absPos || (head_ - uint64_t{s.absPos} > cap_)) {
+      bucket[w] = {pos, sTag, tHash};
+      return;
+    }
+    if (s.absPos < oldestAllPos) {
+      oldestAllPos = s.absPos;
+      oldestAll = w;
+    }
+    if (sTag && s.sessionTag == sTag) {
+      ++sameCount;
+      if (s.absPos < oldestSamePos) {
+        oldestSamePos = s.absPos;
+        oldestSame = w;
+      }
+    }
   }
-  const Node &node = nodes_[child];
-  if (!excludeRequestId || ownerOf(node.end) != excludeRequestId)
-    return node.end;
-  return node.altEnd;
+  // Cap any single session to at most half the ways in a full bucket so sibling sessions stay resident.
+  constexpr uint32_t kMaxWaysPerSession = (Ways + 1) / 2;
+  const uint32_t victim = sameCount >= kMaxWaysPerSession ? oldestSame : oldestAll;
+  bucket[victim] = {pos, sTag, tHash};
 }
 
-void GlobalLookupIndex::Epoch::updateNodeEnd(Node &node, uint32_t pos, uint64_t requestId) const noexcept {
-  if (node.end == kNoPos) {
-    node.end = pos;
+void GlobalLookupIndex::append(uint64_t requestId, std::span<const uint32_t> tokens, bool contiguous) {
+  if (!cap_ || tokens.empty())
     return;
+  ensureAllocated();
+  if (tokens.size() > cap_) {
+    tokens = tokens.last(cap_);
+    contiguous = false;
   }
-  if (ownerOf(node.end) != requestId)
-    node.altEnd = node.end;
-  node.end = pos;
-}
+  if (head_ + tokens.size() + 2 >= kRingRebaseHead) {
+    resetContents();
+    contiguous = false;
+  }
+  if (head_ > 1 && (!contiguous || lastRequestId_ != requestId) &&
+      ring_[static_cast<uint32_t>(head_ - 1) & mask_] != kBoundarySentinel) {
+    writeRing(static_cast<uint32_t>(head_) & mask_, kBoundarySentinel);
+    ++head_;
+    runLength_ = 0;
+  }
 
-size_t GlobalLookupIndex::Epoch::locate(uint32_t parent, uint32_t pos) const noexcept {
-  static_assert(LookupIndex::kMinimumMatch == 3);
-  const auto depth = nodes_[parent].depth;
-  const uint32_t token = tokens_[pos - depth];
-  uint64_t key = (uint64_t{parent} << 32) | token;
-  if (!parent) {
-    key ^= uint64_t{tokens_[pos - 1]} * 0xbf58476d1ce4e5b9ULL;
-    key ^= uint64_t{tokens_[pos - 2]} * 0x94d049bb133111ebULL;
-  }
-  key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  key = (key ^ (key >> 27)) * 0x94d049bb133111ebULL;
-  const size_t mask = table_.size() - 1;
-  for (size_t at = (key ^ (key >> 31)) & mask;; at = (at + 1) & mask) {
-    const Edge e = table_[at];
-    if (!e.child)
-      return at;
-    if (e.parent != parent)
-      continue;
-    const uint32_t prev = latest(e.child);
-    if (tokens_[prev - depth] == token &&
-        (parent || (tokens_[prev - 1] == tokens_[pos - 1] && tokens_[prev - 2] == tokens_[pos - 2])))
-      return at;
-  }
-}
+  const uint16_t sTag = makeSessionTag(requestId);
+  for (const uint32_t tok : tokens) {
+    const auto pos = static_cast<uint32_t>(head_);
+    writeRing(pos & mask_, tok);
+    ++head_;
 
-uint32_t GlobalLookupIndex::Epoch::locateTail(uint32_t parent, std::span<const uint32_t> tail) const noexcept {
-  static_assert(LookupIndex::kMinimumMatch == 3);
-  const auto depth = nodes_[parent].depth;
-  const size_t last = tail.size() - 1;
-  const uint32_t token = tail[last - depth];
-  uint64_t key = (uint64_t{parent} << 32) | token;
-  if (!parent) {
-    key ^= uint64_t{tail[last - 1]} * 0xbf58476d1ce4e5b9ULL;
-    key ^= uint64_t{tail[last - 2]} * 0x94d049bb133111ebULL;
-  }
-  key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  key = (key ^ (key >> 27)) * 0x94d049bb133111ebULL;
-  const size_t mask = table_.size() - 1;
-  for (size_t at = (key ^ (key >> 31)) & mask;; at = (at + 1) & mask) {
-    const Edge e = table_[at];
-    if (!e.child)
-      return 0;
-    if (e.parent != parent)
-      continue;
-    const uint32_t prev = latest(e.child);
-    if (tokens_[prev - depth] == token &&
-        (parent || (tokens_[prev - 1] == tail[last - 1] && tokens_[prev - 2] == tail[last - 2])))
-      return e.child;
-  }
-}
-
-void GlobalLookupIndex::Epoch::grow() {
-  std::vector<Edge> old(table_.size() * 2);
-  table_.swap(old);
-  for (auto e : old)
-    if (e.child)
-      table_[locate(e.parent, latest(e.child))] = e;
-}
-
-void GlobalLookupIndex::Epoch::extend(uint32_t pos, uint32_t posRun, uint64_t requestId) {
-  if ((occupied_ + 1) * 4 > table_.size() * 3)
-    grow();
-  uint32_t parent = 0;
-  for (;;) {
-    Node &node = nodes_[parent];
-    const uint32_t token = tokens_[pos - node.depth];
-    uint32_t *link = nullptr;
-    if (parent && node.first.child && node.first.token == token) {
-      link = &node.first.child;
-    } else if (parent && node.second.child && node.second.token == token) {
-      link = &node.second.child;
-    } else if (parent && !node.first.child) {
-      node.first = {token, kLeaf | pos};
-      return;
-    } else if (parent && !node.second.child) {
-      node.second = {token, kLeaf | pos};
-      return;
-    } else {
-      auto &edge = table_[locate(parent, pos)];
-      if (!edge.child) {
-        edge = {parent, kLeaf | pos};
-        ++occupied_;
-        return;
-      }
-      link = &edge.child;
-    }
-    const uint32_t child = *link;
-    const uint32_t old = latest(child);
-    uint32_t common = parent ? node.depth + 1 : LookupIndex::kMinimumMatch;
-    if (child & kLeaf) {
-      const uint32_t maxCommon = std::min(posRun, old + 1);
-      while (common < maxCommon && tokens_[old - common] != kBoundarySentinel &&
-             tokens_[pos - common] == tokens_[old - common]) {
-        ++common;
-      }
-      const bool oldEnded =
-          common == kLongestMatch || common > old || tokens_[old - common] == kBoundarySentinel;
-      const bool posEnded = common == posRun;
-      const uint32_t altEnd = ownerOf(old) != requestId ? old : kNoPos;
-      if (oldEnded && posEnded) {
-        if (altEnd == kNoPos) {
-          *link = kLeaf | pos;
-          return;
-        }
-        *link = static_cast<uint32_t>(nodes_.size());
-        nodes_.push_back({common, pos, altEnd, {}, {}});
-        return;
-      }
-      Branch first{}, second{};
-      if (oldEnded) {
-        first = {tokens_[pos - common], kLeaf | pos};
-      } else if (posEnded) {
-        first = {tokens_[old - common], child};
-      } else {
-        first = {tokens_[old - common], child};
-        second = {tokens_[pos - common], kLeaf | pos};
-      }
-      *link = static_cast<uint32_t>(nodes_.size());
-      nodes_.push_back({common, pos, altEnd, first, second});
-      return;
-    }
-    const uint32_t targetDepth = nodes_[child].depth;
-    const uint32_t maxCommon = std::min(targetDepth, posRun);
-    while (common < maxCommon && tokens_[pos - common] == tokens_[old - common])
-      ++common;
-    if (common < targetDepth) {
-      const uint32_t altEnd = ownerOf(old) != requestId ? old : nodes_[child].altEnd;
-      const Branch first{tokens_[old - common], child};
-      const Branch second = common < posRun ? Branch{tokens_[pos - common], kLeaf | pos} : Branch{};
-      *link = static_cast<uint32_t>(nodes_.size());
-      nodes_.push_back({common, pos, altEnd, first, second});
-      return;
-    }
-    updateNodeEnd(nodes_[child], pos, requestId);
-    if (common == posRun)
-      return;
-    parent = child;
-  }
-}
-
-void GlobalLookupIndex::Epoch::appendSentinel() {
-  tokens_.push_back(kBoundarySentinel);
-  runLength_ = 0;
-}
-
-void GlobalLookupIndex::Epoch::append(uint64_t requestId, std::span<const uint32_t> tokens) {
-  if (tokens.empty())
-    return;
-  if (tokens.size() > kLeaf - tokens_.size())
-    throw std::length_error("a global lookup epoch holds at most 2^31 tokens");
-  if (nodes_.empty()) {
-    nodes_.resize(1);
-    table_.resize(kInitialSlots);
-  }
-  if (spans_.empty() || spans_.back().requestId != requestId)
-    spans_.push_back({static_cast<uint32_t>(tokens_.size()), requestId});
-  tokens_.reserve(tokens_.size() + tokens.size());
-  for (const uint32_t token : tokens) {
-    const auto pos = static_cast<uint32_t>(tokens_.size());
-    tokens_.push_back(token);
-    if (token == kBoundarySentinel) {
+    if (tok == kBoundarySentinel) {
       runLength_ = 0;
       continue;
     }
     ++runLength_;
-    if (runLength_ >= LookupIndex::kMinimumMatch)
-      extend(pos, std::min(runLength_, kLongestMatch), requestId);
+    if (runLength_ >= 5) {
+      const uint32_t t0 = tok;
+      const uint32_t t1 = ring_[(pos - 1) & mask_];
+      const uint32_t t2 = ring_[(pos - 2) & mask_];
+      const uint32_t t3 = ring_[(pos - 3) & mask_];
+      const uint32_t t4 = ring_[(pos - 4) & mask_];
+      const uint64_t h5 = hash5(t0, t1, t2, t3, t4);
+      insertSlot<kWays5>(table5_.data() + ((h5 & mask5_) * kWays5), pos, sTag,
+                         static_cast<uint16_t>(h5 >> 48));
+
+      if (runLength_ >= 12) {
+        uint64_t h12 = (uint64_t{t0} * kNgramMults[0]) ^ (uint64_t{t1} * kNgramMults[1]) ^
+                       (uint64_t{t2} * kNgramMults[2]) ^ (uint64_t{t3} * kNgramMults[3]) ^
+                       (uint64_t{t4} * kNgramMults[4]);
+        for (uint32_t k = 5; k < 12; ++k)
+          h12 ^= uint64_t{ring_[(pos - k) & mask_]} * kNgramMults[k];
+        h12 = mix64(h12);
+        insertSlot<kWays12>(table12_.data() + ((h12 & mask12_) * kWays12), pos, sTag,
+                            static_cast<uint16_t>(h12 >> 48));
+      }
+    }
   }
   lastRequestId_ = requestId;
 }
 
-LookupIndex::Match GlobalLookupIndex::Epoch::matchTail(std::span<const uint32_t> tail, uint64_t excludeRequestId,
-                                                       uint32_t minimumMatch) const noexcept {
-  if (tokens_.size() < LookupIndex::kMinimumMatch || tail.size() < minimumMatch)
+void GlobalLookupIndex::appendBoundary() {
+  if (!cap_ || ring_.empty())
+    return;
+  if (head_ + 2 >= kRingRebaseHead) {
+    resetContents();
+    return;
+  }
+  if (head_ > 1 && ring_[static_cast<uint32_t>(head_ - 1) & mask_] != kBoundarySentinel) {
+    writeRing(static_cast<uint32_t>(head_) & mask_, kBoundarySentinel);
+    ++head_;
+  }
+  runLength_ = 0;
+  lastRequestId_ = 0;
+}
+
+void GlobalLookupIndex::clear() noexcept {
+  static_cast<void>(reclaimMemory());
+}
+
+uint64_t GlobalLookupIndex::approximateHostBytes() const noexcept {
+  if (ring_.empty())
+    return 0;
+  return uint64_t{ring_.size()} * sizeof(uint32_t) + uint64_t{table5_.size()} * sizeof(Slot) +
+         uint64_t{table12_.size()} * sizeof(Slot);
+}
+
+uint64_t GlobalLookupIndex::reclaimMemory() noexcept {
+  const uint64_t freed = approximateHostBytes();
+  if (!freed)
+    return 0;
+  std::vector<uint32_t>().swap(ring_);
+  std::vector<Slot>().swap(table5_);
+  std::vector<Slot>().swap(table12_);
+  head_ = 1;
+  runLength_ = 0;
+  lastRequestId_ = 0;
+  return freed;
+}
+
+GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint32_t> tail,
+                                                           uint64_t excludeRequestId) const noexcept {
+  if (!cap_ || ring_.empty() || head_ <= minimumMatch_ || tail.size() < minimumMatch_)
     return {};
   const size_t n = tail.size();
   const uint32_t maxTail = static_cast<uint32_t>(std::min<size_t>(n, kLongestMatch));
   uint32_t tailRun = 0;
   while (tailRun < maxTail && tail[n - 1 - tailRun] != kBoundarySentinel)
     ++tailRun;
-  if (tailRun < minimumMatch)
+  if (tailRun < minimumMatch_)
     return {};
-  LookupIndex::Match best{};
-  uint32_t parent = 0;
-  for (;;) {
-    const Node &node = nodes_[parent];
-    if (node.depth >= tailRun)
-      break;
-    const uint32_t token = tail[n - 1 - node.depth];
-    uint32_t child = 0;
-    if (parent && node.first.child && node.first.token == token)
-      child = node.first.child;
-    else if (parent && node.second.child && node.second.token == token)
-      child = node.second.child;
-    else
-      child = locateTail(parent, tail);
-    if (!child)
-      break;
-    const uint32_t candidate = bestPosIn(child, excludeRequestId);
-    if (candidate == kNoPos)
-      break;
-    uint32_t common = parent ? node.depth + 1 : LookupIndex::kMinimumMatch;
-    if (child & kLeaf) {
-      const uint32_t maxCommon = std::min(tailRun, candidate + 1);
-      while (common < maxCommon && tokens_[candidate - common] != kBoundarySentinel &&
-             tail[n - 1 - common] == tokens_[candidate - common]) {
+
+  const uint16_t excludeTag = makeSessionTag(excludeRequestId);
+  CrossMatch best{};
+  bool bestHasCont = false;
+
+  const auto evalBucket = [&](const Slot *bucket, uint32_t ways, uint16_t qTagHash) noexcept {
+    for (uint32_t w = 0; w < ways; ++w) {
+      const Slot s = bucket[w];
+      if (!s.absPos || s.tagHash != qTagHash)
+        continue;
+      if (excludeTag && s.sessionTag == excludeTag)
+        continue;
+      const uint64_t age = head_ - uint64_t{s.absPos};
+      if (age == 0 || age > cap_)
+        continue;
+      const uint64_t maxValidBack = std::min<uint64_t>(uint64_t{cap_} - age + 1, uint64_t{s.absPos});
+      const uint32_t maxBack = static_cast<uint32_t>(std::min<uint64_t>(tailRun, maxValidBack));
+      if (maxBack < minimumMatch_ || maxBack < best.length)
+        continue;
+
+      uint32_t common = 0;
+      while (common < maxBack) {
+        const uint32_t rtok = ring_[(s.absPos - common) & mask_];
+        if (rtok == kBoundarySentinel || rtok != tail[n - 1 - common])
+          break;
         ++common;
       }
-      if (common >= minimumMatch)
-        best = {common, candidate};
-      break;
+      if (common < minimumMatch_)
+        continue;
+
+      const bool hasCont =
+          (uint64_t{s.absPos} + 1 < head_) && (ring_[(s.absPos + 1) & mask_] != kBoundarySentinel);
+      if (common > best.length ||
+          (common == best.length && ((hasCont && !bestHasCont) || (hasCont == bestHasCont && s.absPos > best.end)))) {
+        best = {common, s.absPos};
+        bestHasCont = hasCont;
+      }
     }
-    const uint32_t targetDepth = nodes_[child].depth;
-    const uint32_t maxCommon = std::min(targetDepth, tailRun);
-    while (common < maxCommon && tail[n - 1 - common] == tokens_[candidate - common])
-      ++common;
-    if (common >= minimumMatch)
-      best = {common, candidate};
-    if (common < targetDepth)
-      break;
-    parent = child;
+  };
+
+  // Probe 12-gram table first for long matches.
+  if (tailRun >= 12) {
+    uint64_t h12 = 0;
+    for (uint32_t k = 0; k < 12; ++k)
+      h12 ^= uint64_t{tail[n - 1 - k]} * kNgramMults[k];
+    h12 = mix64(h12);
+    evalBucket(table12_.data() + ((h12 & mask12_) * kWays12), kWays12, static_cast<uint16_t>(h12 >> 48));
+    if (best.length == tailRun && bestHasCont)
+      return best;
   }
+
+  // Probe 5-gram table.
+  const uint64_t h5 = hash5(tail[n - 1], tail[n - 2], tail[n - 3], tail[n - 4], tail[n - 5]);
+  evalBucket(table5_.data() + ((h5 & mask5_) * kWays5), kWays5, static_cast<uint16_t>(h5 >> 48));
   return best;
 }
 
-bool GlobalLookupIndex::Epoch::hasContinuation(uint32_t end) const noexcept {
-  const size_t next = size_t{end} + 1;
-  return next < tokens_.size() && tokens_[next] != kBoundarySentinel;
-}
-
-std::span<const uint32_t> GlobalLookupIndex::Epoch::proposals(uint32_t end, uint32_t count) const noexcept {
-  const size_t begin = size_t{end} + 1;
-  if (begin >= tokens_.size() || !count)
-    return {};
-  const size_t limit = std::min<size_t>(count, tokens_.size() - begin);
-  size_t len = 0;
-  while (len < limit && tokens_[begin + len] != kBoundarySentinel)
-    ++len;
-  return std::span(tokens_).subspan(begin, len);
-}
-
-GlobalLookupIndex::GlobalLookupIndex(uint32_t totalTokens, uint32_t minimumMatch)
-    : epochCap_(totalTokens ? std::max<uint32_t>(1, totalTokens / 2) : 0),
-      minimumMatch_(std::clamp(minimumMatch, LookupIndex::kMinimumMatch, kLongestMatch)) {}
-
-void GlobalLookupIndex::append(uint64_t requestId, std::span<const uint32_t> tokens, bool contiguous) {
-  if (!epochCap_ || tokens.empty())
-    return;
-  if (tokens.size() > epochCap_) {
-    tokens = tokens.last(epochCap_);
-    contiguous = false;
-  }
-  const auto activeTokens = active_.tokens();
-  bool needSentinel = !activeTokens.empty() && (!contiguous || active_.lastRequestId() != requestId) &&
-                      activeTokens.back() != kBoundarySentinel;
-  if (activeTokens.size() + tokens.size() + (needSentinel ? 1 : 0) > epochCap_) {
-    previous_ = std::move(active_);
-    active_ = Epoch();
-    needSentinel = false;
-  }
-  if (needSentinel)
-    active_.appendSentinel();
-  active_.append(requestId, tokens);
-}
-
-void GlobalLookupIndex::appendBoundary() {
-  if (!epochCap_)
-    return;
-  const auto activeTokens = active_.tokens();
-  if (!activeTokens.empty() && activeTokens.back() != kBoundarySentinel && activeTokens.size() < epochCap_)
-    active_.appendSentinel();
-  active_.setLastRequestId(0);
-}
-
-void GlobalLookupIndex::clear() noexcept {
-  active_.reset();
-  previous_.reset();
-}
-
-uint64_t GlobalLookupIndex::approximateHostBytes() const noexcept {
-  return active_.approximateHostBytes() + previous_.approximateHostBytes();
-}
-
-uint64_t GlobalLookupIndex::previousEpochBytes() const noexcept {
-  return previous_.approximateHostBytes();
-}
-
-uint64_t GlobalLookupIndex::reclaimPreviousEpoch() noexcept {
-  const uint64_t freed = previous_.approximateHostBytes();
-  if (!freed)
-    return 0;
-  previous_.reset();
-  return freed;
-}
-
-GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint32_t> tail,
-                                                           uint64_t excludeRequestId) const noexcept {
-  if (!epochCap_)
-    return {};
-  const LookupIndex::Match activeMatch = active_.matchTail(tail, excludeRequestId, minimumMatch_);
-  const LookupIndex::Match previousMatch = previous_.matchTail(tail, excludeRequestId, minimumMatch_);
-  if (!activeMatch.length && !previousMatch.length)
-    return {};
-  if (activeMatch.length > previousMatch.length)
-    return {activeMatch.length, 0, activeMatch.end};
-  if (previousMatch.length > activeMatch.length)
-    return {previousMatch.length, 1, previousMatch.end};
-  // Tie on match length: prefer active_ (more recent) unless active_ has no continuation and previous_ does.
-  if (!active_.hasContinuation(activeMatch.end) && previous_.hasContinuation(previousMatch.end))
-    return {previousMatch.length, 1, previousMatch.end};
-  return {activeMatch.length, 0, activeMatch.end};
-}
-
 std::span<const uint32_t> GlobalLookupIndex::proposals(CrossMatch match, uint32_t count) const noexcept {
-  if (!match.length)
+  if (!match.length || !count || ring_.empty())
     return {};
-  if (match.epoch == 0)
-    return active_.proposals(match.end, count);
-  if (match.epoch == 1)
-    return previous_.proposals(match.end, count);
-  return {};
+  const uint64_t age = head_ - uint64_t{match.end};
+  if (age == 0 || age > cap_)
+    return {};
+  const uint64_t startPos = uint64_t{match.end} + 1;
+  const uint64_t available = head_ > startPos ? head_ - startPos : 0;
+  const uint32_t startIdx = static_cast<uint32_t>(startPos) & mask_;
+  const size_t maxSpan = ring_.size() - startIdx;
+  const size_t limit = std::min<size_t>({count, static_cast<size_t>(available), maxSpan});
+  size_t len = 0;
+  while (len < limit && ring_[startIdx + len] != kBoundarySentinel)
+    ++len;
+  return std::span(ring_).subspan(startIdx, len);
 }
 
 uint32_t LookupAcceptance::lengthBucket(uint32_t length) {
@@ -495,7 +404,9 @@ float LookupAcceptance::rate(bool samples, uint32_t length, uint32_t depth, Look
   const uint32_t l = lengthBucket(length), d = depthBucket(depth);
   const auto a = static_cast<uint32_t>(agreement);
   const Count &count = counts_[samples][l][d][a];
-  return static_cast<float>((count.accepted + kPriorLabels * (*prior_)[l][d][a]) / (count.labels + kPriorLabels));
+  const double s = scale_[samples];
+  return static_cast<float>((count.accepted * s + kPriorLabels * (*prior_)[l][d][a]) /
+                            (count.labels * s + kPriorLabels));
 }
 
 std::vector<float> LookupAcceptance::chances(bool samples, uint32_t length, uint32_t tokens) const {
@@ -517,21 +428,30 @@ void LookupAcceptance::observe(bool samples, uint32_t length, std::span<const Lo
   if (accepted > verified.size())
     throw std::invalid_argument("invalid lookup outcome");
   const size_t labels = std::min<size_t>(accepted + 1, verified.size());
+  if (!labels)
+    return;
   const double decay = std::exp2(-static_cast<double>(labels) / kHalfLife);
+  double &s = scale_[samples];
+  s *= decay;
+  if (s < 1e-6) [[unlikely]] {
+    Counts &counts = counts_[samples];
+    for (auto &depths : counts)
+      for (auto &agreements : depths)
+        for (Count &count : agreements) {
+          count.accepted *= s;
+          count.labels *= s;
+        }
+    s = 1.0;
+  }
+  const double invS = 1.0 / s;
   Counts &counts = counts_[samples];
-  for (auto &depths : counts)
-    for (auto &agreements : depths)
-      for (Count &count : agreements) {
-        count.accepted *= decay;
-        count.labels *= decay;
-      }
   for (uint32_t depth = 0; depth < labels; ++depth) {
     auto &cells = counts[l][depthBucket(depth)];
-    const double label = depth < accepted ? 1.0 : 0.0;
+    const double label = depth < accepted ? invS : 0.0;
     const auto add = [&](LookupAgreement agreement) {
       Count &count = cells[static_cast<uint32_t>(agreement)];
       count.accepted += label;
-      count.labels += 1.0;
+      count.labels += invS;
     };
     add(verified[depth]);
     if (verified[depth] != LookupAgreement::Unknown)

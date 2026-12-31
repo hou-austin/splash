@@ -1378,11 +1378,11 @@ struct Runtime::Impl {
   }
 
   // Prompt offset where cross-session ingestion starts: skips cached prefix (keeping up to kLongestMatch overlap
-  // tokens for boundary continuity) and caps any single prompt to epochCap / 2 (taking the tail).
+  // tokens for boundary continuity) and caps any single prompt to capacity / 4 (taking the tail).
   [[nodiscard]] uint64_t globalIngestStart(size_t promptSize, uint32_t restoredTokens) const noexcept {
-    if (!crossLookupConfig.enabled() || !globalLookup.epochCap())
+    if (!crossLookupConfig.enabled() || !globalLookup.capacity())
       return promptSize;
-    const uint64_t singleCap = std::max<uint32_t>(1, globalLookup.epochCap() / 2);
+    const uint64_t singleCap = std::max<uint32_t>(1, globalLookup.capacity() / 4);
     uint64_t start = 0;
     if (restoredTokens > 0)
       start = restoredTokens > LookupIndex::kLongestMatch ? restoredTokens - LookupIndex::kLongestMatch : 0;
@@ -1398,18 +1398,72 @@ struct Runtime::Impl {
       throw std::logic_error("no selected token to commit");
     if (samplingPenalties(entry).active())
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
-    commitThinking(entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken, tokens);
+    const bool crossIngest = crossLookupConfig.enabled() && entry.id < kWarmupRequestBase &&
+                             entry.scoreTokens.empty() && entry.maxNewTokens >= 2;
+    const std::optional<Thinking> thinkingBefore = crossIngest && entry.thinking ? entry.thinking : std::nullopt;
+    const std::span<const uint32_t> readBefore = entry.tokens;
+    const std::optional<uint32_t> pendingBefore = entry.pendingToken;
+    commitThinking(entry.thinking, entry.flags, entry.constraint, readBefore, pendingBefore, tokens);
+    if (crossIngest) {
+      if (!thinkingBefore) {
+        globalLookup.append(entry.id, tokens, entry.globalIngestedAny);
+        entry.globalIngestedAny = true;
+      } else if (thinkingBefore->open && entry.thinking && entry.thinking->open) {
+        // V3: Skip verbose <think>...</think> prose in globalLookup; local entry.lookup still indexes it.
+        counters.crossLookupSkippedThinkingTokens += tokens.size();
+        entry.globalIngestedAny = false;
+      } else if (!thinkingBefore->open && (!entry.thinking || !entry.thinking->open)) {
+        globalLookup.append(entry.id, tokens, entry.globalIngestedAny);
+        entry.globalIngestedAny = true;
+      } else {
+        // Rare step crossing <think> or </think>: step per token so non-thinking output never bridges thinking.
+        std::optional<Thinking> probe = thinkingBefore;
+        const bool returns = (entry.flags & RequestThinkingReturns) != 0;
+        const bool header = (entry.flags & RequestThinkingHeader) != 0;
+        for (size_t at = 0; at < tokens.size(); ++at) {
+          const bool wasOpen = probe && probe->open;
+          const uint32_t endClose = probe ? probe->budget.end.back() : 0;
+          const uint32_t tok = tokens[at];
+          if (probe) {
+            ThinkingBudget &budget = probe->budget;
+            if (!probe->open && returns) {
+              probe->open = header ? tokensEndWith(readBefore, pendingBefore, tokens.first(at + 1), budget.start)
+                                   : tok == budget.start.back();
+            } else if (!probe->open && tok == budget.start[probe->startSelected]) {
+              probe->open = ++probe->startSelected == budget.start.size();
+            } else if (!probe->open) {
+              probe.reset();
+            } else if (tok == budget.end.back() || tok == budget.alsoEnds) {
+              if (returns) {
+                probe->open = false;
+                probe->endSelected = 0;
+              } else {
+                probe.reset();
+              }
+            } else if (budget.tokens) {
+              --budget.tokens;
+            } else if (tok == budget.end[probe->endSelected]) {
+              ++probe->endSelected;
+            }
+          }
+          const bool nowOpen = probe && probe->open;
+          if (nowOpen || (wasOpen && tok == endClose)) {
+            ++counters.crossLookupSkippedThinkingTokens;
+            entry.globalIngestedAny = false;
+          } else {
+            globalLookup.append(entry.id, {&tok, 1}, entry.globalIngestedAny);
+            entry.globalIngestedAny = true;
+          }
+        }
+      }
+    }
     // The index already holds the previous anchor.
     if (entry.pendingToken) entry.tokens.push_back(*entry.pendingToken);
     entry.tokens.insert(entry.tokens.end(), tokens.begin(), tokens.end() - 1);
     entry.pendingToken = tokens.back();
     entry.lookup.append(tokens);
-    if (crossLookupConfig.enabled() && entry.id < kWarmupRequestBase && entry.scoreTokens.empty() &&
-        entry.maxNewTokens >= 2) {
-      globalLookup.append(entry.id, tokens, entry.globalIngestedAny);
+    if (crossIngest)
       entry.globalIngested = entry.tokens.size() + 1;
-      entry.globalIngestedAny = true;
-    }
   }
 
   // Indexes the request's tokens through `end` while the GPU runs that chunk; a chunk run again adds nothing.
@@ -2526,10 +2580,14 @@ struct Runtime::Impl {
     std::vector<float> localChances =
         localChain.empty() ? std::vector<float>{} : copyChances(entry, localChain, localLength, lookupAcceptance);
 
+    // V4a: Short-circuit when local lookup already covers the full step at P >= kSure (0.9).
+    const bool sureLocal =
+        !localChances.empty() && !LookupAcceptance::needsDraft(localChances, std::min(depth + 1, kDecodeRows));
+
     GlobalLookupIndex::CrossMatch crossMatch{};
     std::span<const uint32_t> crossChain{};
     std::vector<float> crossChances;
-    if (crossLookupConfig.enabled() && entry.id < kWarmupRequestBase && maxChain > 0) {
+    if (!sureLocal && crossLookupConfig.enabled() && entry.id < kWarmupRequestBase && maxChain > 0) {
       const std::span<const uint32_t> allTokens = index.tokens();
       const std::span<const uint32_t> tail =
           allTokens.last(std::min<size_t>(allTokens.size(), LookupIndex::kLongestMatch));
@@ -4059,10 +4117,10 @@ ModelMemoryAdmission Runtime::reserveSpilledReads(uint64_t requestId, SpilledRea
 uint64_t Runtime::releaseIdleBuffer(bool keepLane) noexcept {
   if (const uint64_t stateBytes = impl_->states.releaseOneIdle(keepLane))
     return stateBytes;
-  // Under aggressive reclamation (keepLane == false), drop the older cross-session lookup epoch
+  // Under aggressive reclamation (keepLane == false), release the cross-session ring and hash tables
   // to relieve host RAM pressure without misreporting host bytes as Metal state ledger bytes.
-  if (!keepLane && impl_->globalLookup.reclaimPreviousEpoch())
-    ++impl_->counters.crossLookupReclaimedEpochs;
+  if (!keepLane && impl_->globalLookup.reclaimMemory())
+    ++impl_->counters.crossLookupReclaimedCount;
   return 0;
 }
 
@@ -4635,8 +4693,7 @@ ModelTelemetry Runtime::telemetry() const noexcept {
   result.verifyBudget = impl_->verifyBudget.has_value();
   result.crossLookupEnabled = impl_->crossLookupConfig.enabled();
   result.crossLookupTotalTokens = impl_->globalLookup.totalTokens();
-  result.crossLookupActiveTokens = impl_->globalLookup.activeTokens().size();
-  result.crossLookupPreviousTokens = impl_->globalLookup.previousTokens().size();
+  result.crossLookupRingTokens = impl_->globalLookup.liveTokens();
   result.crossLookupHostBytes = impl_->globalLookup.approximateHostBytes();
   for (uint32_t lanes = 1; impl_->stepCosts && lanes <= impl_->geometry.target.lanes; ++lanes)
     result.stepResidualMilliseconds[lanes - 1] = impl_->stepCosts->residual(lanes);

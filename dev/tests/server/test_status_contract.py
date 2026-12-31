@@ -84,10 +84,10 @@ class StatusContractTests(unittest.TestCase):
         self.assertNotIn("splash_cross_lookup_cycles_total", prometheus_metrics(status))
         status["cross_lookup"] = {
             "total_tokens": 2097152,
-            "active_tokens": 100000,
-            "previous_tokens": 50000,
-            "host_bytes": 8500000,
-            "reclaimed_epochs": 1,
+            "ring_tokens": 150000,
+            "host_bytes": 92274944,
+            "reclaimed": 1,
+            "skipped_thinking_tokens": 4200,
             "cycles": 12,
             "proposed_tokens": 90,
             "accepted_tokens": 64,
@@ -97,12 +97,15 @@ class StatusContractTests(unittest.TestCase):
             "local_accepted_tokens": 160,
         }
         lines = prometheus_metrics(status).splitlines()
-        self.assertIn("# TYPE splash_cross_lookup_active_tokens gauge", lines)
-        self.assertIn("splash_cross_lookup_active_tokens 100000", lines)
-        self.assertIn("splash_cross_lookup_previous_tokens 50000", lines)
-        self.assertIn("splash_cross_lookup_host_bytes 8500000", lines)
-        self.assertIn("# TYPE splash_cross_lookup_reclaimed_epochs_total counter", lines)
-        self.assertIn("splash_cross_lookup_reclaimed_epochs_total 1", lines)
+        self.assertIn("# TYPE splash_cross_lookup_ring_tokens gauge", lines)
+        self.assertIn("splash_cross_lookup_ring_tokens 150000", lines)
+        self.assertIn("splash_cross_lookup_host_bytes 92274944", lines)
+        self.assertIn("# TYPE splash_cross_lookup_reclaimed_total counter", lines)
+        self.assertIn("splash_cross_lookup_reclaimed_total 1", lines)
+        self.assertIn(
+            "# TYPE splash_cross_lookup_skipped_thinking_tokens_total counter", lines
+        )
+        self.assertIn("splash_cross_lookup_skipped_thinking_tokens_total 4200", lines)
         self.assertIn("# TYPE splash_cross_lookup_cycles_total counter", lines)
         self.assertIn("splash_cross_lookup_cycles_total 12", lines)
         self.assertIn("splash_cross_lookup_proposed_tokens_total 90", lines)

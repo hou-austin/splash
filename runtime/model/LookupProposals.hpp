@@ -64,23 +64,24 @@ private:
   Match match_;
 };
 
-// Engine-wide 2-epoch rotating compressed reversed-suffix trie for cross-session prompt lookup.
-// Bounded memory: each epoch holds at most `epochCap_` tokens; when `active_` fills, it rotates into `previous_`.
+// Engine-wide flat circular ring + multi-scale direct-mapped hash tables (4-way 5-gram + 2-way 12-gram)
+// for cross-session prompt lookup. Fixed 44 B/token host ceiling, lazy-allocated on first append.
 class GlobalLookupIndex final {
 public:
   // Reserved token value separating requests and non-contiguous spans; never matched or bridged across.
   static constexpr uint32_t kBoundarySentinel = std::numeric_limits<uint32_t>::max();
-  static constexpr uint32_t kDefaultEpochTokens = 262144;
-  static constexpr uint32_t kDefaultTotalTokens = kDefaultEpochTokens * 2;
+  static constexpr uint32_t kDefaultTotalTokens = 524288;
   static constexpr uint32_t kCrossMinimumMatch = 5;
   static constexpr uint32_t kLongestMatch = LookupIndex::kLongestMatch;
+  static constexpr uint32_t kWays5 = 4;
+  static constexpr uint32_t kWays12 = 2;
+  // Mirror tail at the end of `ring_` so proposals() returns a zero-copy contiguous span across wraparound.
+  static constexpr uint32_t kMirrorTail = 64;
 
   struct CrossMatch final {
     // 0 without a match.
     uint32_t length = 0;
-    // 0 = active_, 1 = previous_.
-    uint32_t epoch = 0;
-    // The index of the earlier occurrence's last token within its epoch.
+    // Monotonic absolute ring position of the earlier occurrence's last token (0 without a match).
     uint32_t end = 0;
 
     bool operator==(const CrossMatch &) const = default;
@@ -90,100 +91,67 @@ public:
                              uint32_t minimumMatch = kCrossMinimumMatch);
 
   [[nodiscard]] static constexpr uint64_t maxHostBytes(uint32_t totalTokens) noexcept {
-    return uint64_t{totalTokens} * kLookupIndexTokenBytes;
+    return uint64_t{totalTokens} * kGlobalLookupTokenBytes;
   }
 
   // Appends tokens belonging to `requestId`. Emits `kBoundarySentinel` whenever `requestId` changes
-  // or `contiguous` is false. Rotates `active_` into `previous_` before exceeding `epochCap_`.
+  // or `contiguous` is false.
   void append(uint64_t requestId, std::span<const uint32_t> tokens, bool contiguous = true);
   void appendBoundary();
   void clear() noexcept;
 
-  // Approximate current host RAM usage across active_ and previous_ epochs.
+  // Approximate current allocated host RAM across ring + hash tables (0 before first append or after reclaim).
   [[nodiscard]] uint64_t approximateHostBytes() const noexcept;
-  [[nodiscard]] uint64_t previousEpochBytes() const noexcept;
-  // Drops and frees the older previous_ epoch under memory pressure; returns bytes freed (0 if already empty).
-  uint64_t reclaimPreviousEpoch() noexcept;
+  // Releases ring and hash table backing memory under aggressive memory pressure; returns bytes freed (0 if empty).
+  uint64_t reclaimMemory() noexcept;
 
-  // Read-only traversal over `active_` then `previous_`, skipping positions owned by `excludeRequestId`
+  // Read-only O(1) multi-scale probe (12-gram then 5-gram), skipping positions owned by `excludeRequestId`
   // (pass 0 to allow any request). Requires at least `minimumMatch_` matching tokens.
   [[nodiscard]] CrossMatch matchTail(std::span<const uint32_t> tail,
                                      uint64_t excludeRequestId = 0) const noexcept;
-  // Up to `count` tokens that followed `match`, truncated before `kBoundarySentinel` or epoch end.
+  // Up to `count` tokens that followed `match`, truncated before `kBoundarySentinel` or live ring head.
   [[nodiscard]] std::span<const uint32_t> proposals(CrossMatch match, uint32_t count) const noexcept;
 
-  [[nodiscard]] uint32_t epochCap() const noexcept { return epochCap_; }
-  [[nodiscard]] uint32_t totalTokens() const noexcept { return epochCap_ * 2; }
+  [[nodiscard]] uint32_t capacity() const noexcept { return cap_; }
+  [[nodiscard]] uint32_t totalTokens() const noexcept { return cap_; }
   [[nodiscard]] uint32_t minimumMatch() const noexcept { return minimumMatch_; }
-  [[nodiscard]] std::span<const uint32_t> activeTokens() const noexcept { return active_.tokens(); }
-  [[nodiscard]] std::span<const uint32_t> previousTokens() const noexcept { return previous_.tokens(); }
+  [[nodiscard]] uint64_t liveTokens() const noexcept {
+    return ring_.empty() || head_ <= 1 ? 0 : std::min<uint64_t>(head_ - 1, cap_);
+  }
 
 private:
-  class Epoch final {
-  public:
-    static constexpr uint32_t kLeaf = uint32_t{1} << 31;
-    static constexpr uint32_t kNoPos = std::numeric_limits<uint32_t>::max();
-
-    Epoch() = default;
-
-    void reset() noexcept;
-    void appendSentinel();
-    void append(uint64_t requestId, std::span<const uint32_t> tokens);
-    [[nodiscard]] LookupIndex::Match matchTail(std::span<const uint32_t> tail, uint64_t excludeRequestId,
-                                               uint32_t minimumMatch) const noexcept;
-    [[nodiscard]] std::span<const uint32_t> proposals(uint32_t end, uint32_t count) const noexcept;
-    [[nodiscard]] bool hasContinuation(uint32_t end) const noexcept;
-    [[nodiscard]] uint64_t approximateHostBytes() const noexcept;
-    [[nodiscard]] std::span<const uint32_t> tokens() const noexcept { return tokens_; }
-    [[nodiscard]] uint64_t lastRequestId() const noexcept { return lastRequestId_; }
-    void setLastRequestId(uint64_t requestId) noexcept { lastRequestId_ = requestId; }
-
-  private:
-    struct Branch final {
-      uint32_t token = kBoundarySentinel;
-      uint32_t child = 0;
-    };
-    struct Node final {
-      uint32_t depth = 0;
-      uint32_t end = kNoPos;
-      // Latest occurrence in this subtree from a request other than ownerOf(end), or kNoPos.
-      uint32_t altEnd = kNoPos;
-      Branch first{};
-      Branch second{};
-    };
-    struct Edge final {
-      uint32_t parent = 0;
-      uint32_t child = 0;
-    };
-    struct Span final {
-      uint32_t startPos = 0;
-      uint64_t requestId = 0;
-    };
-
-    [[nodiscard]] uint32_t latest(uint32_t child) const noexcept {
-      return (child & kLeaf) ? (child ^ kLeaf) : nodes_[child].end;
-    }
-    [[nodiscard]] uint64_t ownerOf(uint32_t pos) const noexcept;
-    [[nodiscard]] uint32_t bestPosIn(uint32_t child, uint64_t excludeRequestId) const noexcept;
-    void updateNodeEnd(Node &node, uint32_t pos, uint64_t requestId) const noexcept;
-    [[nodiscard]] size_t locate(uint32_t parent, uint32_t pos) const noexcept;
-    [[nodiscard]] uint32_t locateTail(uint32_t parent, std::span<const uint32_t> tail) const noexcept;
-    void grow();
-    void extend(uint32_t pos, uint32_t posRun, uint64_t requestId);
-
-    std::vector<uint32_t> tokens_;
-    std::vector<Node> nodes_;
-    std::vector<Edge> table_;
-    std::vector<Span> spans_;
-    size_t occupied_ = 0;
-    uint32_t runLength_ = 0;
-    uint64_t lastRequestId_ = 0;
+  struct Slot final {
+    uint32_t absPos = 0;     // 0 = empty; live positions start at 1
+    uint16_t sessionTag = 0; // non-zero 16-bit hash of requestId for O(1) self-exclusion
+    uint16_t tagHash = 0;    // 16-bit n-gram hash fingerprint to reject bucket collisions before reading ring
   };
+  static_assert(sizeof(Slot) == 8);
 
-  uint32_t epochCap_ = kDefaultEpochTokens;
+  void ensureAllocated();
+  void resetContents() noexcept;
+  void writeRing(uint32_t idx, uint32_t tok) noexcept {
+    ring_[idx] = tok;
+    if (idx < mirror_)
+      ring_[cap_ + idx] = tok;
+  }
+  template <uint32_t Ways>
+  void insertSlot(Slot *bucket, uint32_t pos, uint16_t sTag, uint16_t tHash) noexcept;
+
+  uint32_t cap_ = 0;
+  uint32_t mask_ = 0;
+  uint32_t mirror_ = 0;
+  uint32_t buckets5_ = 0;
+  uint32_t mask5_ = 0;
+  uint32_t buckets12_ = 0;
+  uint32_t mask12_ = 0;
   uint32_t minimumMatch_ = kCrossMinimumMatch;
-  Epoch active_;
-  Epoch previous_;
+  std::vector<uint32_t> ring_;
+  std::vector<Slot> table5_;
+  std::vector<Slot> table12_;
+  // 0 is reserved for empty slots; live positions start at 1.
+  uint64_t head_ = 1;
+  uint32_t runLength_ = 0;
+  uint64_t lastRequestId_ = 0;
 };
 
 // How a lookup token compares with the draft's candidates at its depth.
@@ -311,8 +279,9 @@ private:
   };
   using Counts = std::array<std::array<std::array<Count, kAgreements>, kDepthBuckets>, kLengthBuckets>;
   const Table *prior_ = &kPrior;
-  // The greedy lanes', then the sampled lanes'.
+  // The greedy lanes', then the sampled lanes', with lazy per-polarity decay scales.
   std::array<Counts, 2> counts_{};
+  std::array<double, 2> scale_{1.0, 1.0};
 };
 
 // `candidates` holds SPLASH_DRAFT_CANDIDATES per proposal position, most likely first.

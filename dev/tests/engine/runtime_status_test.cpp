@@ -1165,10 +1165,10 @@ void testCrossLookupStatus() {
           "disabled cross-lookup unexpectedly emitted status section");
   status.sample.telemetry.crossLookupEnabled = true;
   status.sample.telemetry.crossLookupTotalTokens = 2'097'152;
-  status.sample.telemetry.crossLookupActiveTokens = 100'000;
-  status.sample.telemetry.crossLookupPreviousTokens = 50'000;
-  status.sample.telemetry.crossLookupHostBytes = 8'500'000;
-  status.sample.telemetry.crossLookupReclaimedEpochs = 1;
+  status.sample.telemetry.crossLookupRingTokens = 150'000;
+  status.sample.telemetry.crossLookupHostBytes = 92'274'944;
+  status.sample.telemetry.crossLookupReclaimedCount = 1;
+  status.sample.telemetry.crossLookupSkippedThinkingTokens = 4'200;
   status.sample.telemetry.crossLookupCycles = 12;
   status.sample.telemetry.crossLookupProposedTokens = 90;
   status.sample.telemetry.crossLookupAcceptedTokens = 64;
@@ -1177,8 +1177,8 @@ void testCrossLookupStatus() {
   status.sample.telemetry.localLookupProposedTokens = 200;
   status.sample.telemetry.localLookupAcceptedTokens = 160;
   const std::string json = status.json();
-  require(json.find("\"cross_lookup\":{\"total_tokens\":2097152,\"active_tokens\":100000,"
-                    "\"previous_tokens\":50000,\"host_bytes\":8500000,\"reclaimed_epochs\":1,"
+  require(json.find("\"cross_lookup\":{\"total_tokens\":2097152,\"ring_tokens\":150000,"
+                    "\"host_bytes\":92274944,\"reclaimed\":1,\"skipped_thinking_tokens\":4200,"
                     "\"cycles\":12,\"proposed_tokens\":90,\"accepted_tokens\":64,"
                     "\"draft_skipped_cycles\":3,\"local_cycles\":40,\"local_proposed_tokens\":200,"
                     "\"local_accepted_tokens\":160}") != std::string::npos,

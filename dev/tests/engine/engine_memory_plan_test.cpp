@@ -1801,7 +1801,7 @@ TEST(CrossLookupMemoryBudget) {
   const EngineMemoryPlan crossPlan = test::requireMemoryPlan(device(), enabled);
   const auto &base = basePlan.breakdown();
   const auto &cross = crossPlan.breakdown();
-  require(cross.crossLookupBytes == 524288ULL * splash::model::kLookupIndexTokenBytes &&
+  require(cross.crossLookupBytes == 524288ULL * splash::model::kGlobalLookupTokenBytes &&
               cross.fixedRuntimeBytes == base.fixedRuntimeBytes + cross.crossLookupBytes &&
               cross.dynamicBudgetBytes == base.dynamicBudgetBytes - cross.crossLookupBytes,
           "enabled cross-lookup did not deduct exact host ceiling from dynamic budget");
