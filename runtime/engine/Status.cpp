@@ -801,15 +801,11 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
         w.field("capacity_tokens", executorTelemetry.crossLookupCapacityTokens)
             .field("ring_tokens", executorTelemetry.crossLookupRingTokens)
             .field("host_bytes", executorTelemetry.crossLookupHostBytes)
-            .field("reclaimed", executorTelemetry.crossLookupReclaimedCount)
             .field("skipped_thinking_tokens", executorTelemetry.crossLookupSkippedThinkingTokens)
             .field("cycles", executorTelemetry.crossLookupCycles)
             .field("proposed_tokens", executorTelemetry.crossLookupProposedTokens)
             .field("accepted_tokens", executorTelemetry.crossLookupAcceptedTokens)
-            .field("draft_skipped_cycles", executorTelemetry.crossLookupDraftSkippedCycles)
-            .field("local_cycles", executorTelemetry.localLookupCycles)
-            .field("local_proposed_tokens", executorTelemetry.localLookupProposedTokens)
-            .field("local_accepted_tokens", executorTelemetry.localLookupAcceptedTokens);
+            .field("draft_skipped_cycles", executorTelemetry.crossLookupDraftSkippedCycles);
       });
     }
     // null before a lane count's first cycle.

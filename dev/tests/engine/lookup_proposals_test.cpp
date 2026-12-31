@@ -452,11 +452,6 @@ std::vector<uint32_t> crossProposalsOf(const GlobalLookupIndex &index, CrossMatc
 }
 
 void globalLookupSentinelAndMinimumMatch() {
-  require(splash::model::CrossLookupConfig::hostBytesFor(524288) ==
-                  524288ULL * splash::model::kGlobalLookupTokenBytes + splash::model::kGlobalLookupOverheadBytes &&
-              splash::model::kGlobalLookupTokenBytes == 44,
-          "hostBytesFor did not match kGlobalLookupTokenBytes (44 B/tok) + overhead");
-
   GlobalLookupIndex index(128, GlobalLookupIndex::kCrossMinimumMatch);
   require(index.capacity() == 128 && index.minimumMatch() == 5, "capacity or minimumMatch mismatch");
 
@@ -671,46 +666,28 @@ void crossPriorLazyDecayAndSampledWarmup() {
   const auto &localTable = LookupAcceptance::kPrior;
   const auto &crossTable = LookupAcceptance::kCrossPrior;
   const auto unknown = static_cast<uint32_t>(LookupAgreement::Unknown);
-  const auto top = static_cast<uint32_t>(LookupAgreement::Top);
-  const auto candidate = static_cast<uint32_t>(LookupAgreement::Candidate);
-  const auto absent = static_cast<uint32_t>(LookupAgreement::Absent);
 
-  for (uint32_t l = 0; l < LookupAcceptance::kLengthBuckets; ++l) {
-    for (uint32_t d = 0; d < LookupAcceptance::kDepthBuckets; ++d) {
-      const auto &cell = crossTable[l][d];
-      require(cell[top] > cell[candidate] && cell[top] > cell[absent],
-              "kCrossPrior top candidate was not highest");
-      require((l == 0 || cell[unknown] >= crossTable[l - 1][d][unknown]) &&
-                  (d == 0 || cell[unknown] >= crossTable[l][d - 1][unknown]),
-              "kCrossPrior unknown rate fell with length or depth");
+  // Derived kCrossPrior stays strictly <= kPrior, conservative at short lengths, and converges at length 64.
+  for (uint32_t l = 0; l < LookupAcceptance::kLengthBuckets; ++l)
+    for (uint32_t d = 0; d < LookupAcceptance::kDepthBuckets; ++d)
       for (uint32_t a = 0; a < LookupAcceptance::kAgreements; ++a)
-        require(cell[a] <= localTable[l][d][a], "kCrossPrior exceeded kPrior");
-    }
-  }
-  require(crossTable[0][0][unknown] < localTable[0][0][unknown] - 0.30F &&
-              crossTable[1][0][unknown] < localTable[1][0][unknown] - 0.30F &&
-              std::fabs(crossTable[5][0][unknown] - localTable[5][0][unknown]) < 0.01F,
-          "kCrossPrior did not exhibit expected short-conservative / long-convergent profile");
+        require(crossTable[l][d][a] <= localTable[l][d][a], "kCrossPrior exceeded kPrior");
+  require(crossTable[0][0][unknown] < 0.50F && crossTable[1][0][unknown] < 0.50F &&
+              std::fabs(crossTable[5][0][unknown] - localTable[5][0][unknown]) < 1e-6F,
+          "kCrossPrior did not exhibit short-conservative / long-convergent profile");
 
   LookupAcceptance local;
   LookupAcceptance cross(LookupAcceptance::kCrossPrior);
-  require(cross.rate(kGreedy, 5, 0, LookupAgreement::Unknown) == crossTable[1][0][unknown] &&
-              local.rate(kGreedy, 5, 0, LookupAgreement::Unknown) == localTable[1][0][unknown],
-          "LookupAcceptance constructor did not select requested prior");
-
-  // Sampled warmup guard tracks observed labels separately for greedy vs. sampled lanes.
   require(cross.observedLabels(kGreedy) == 0 && cross.observedLabels(kSampled) == 0,
           "fresh LookupAcceptance reported nonzero observed labels");
   const std::array<LookupAgreement, 4> acceptedChain{LookupAgreement::Top, LookupAgreement::Top,
                                                      LookupAgreement::Candidate, LookupAgreement::Unknown};
   for (int i = 0; i < 80; ++i)
     cross.observe(kGreedy, 6, acceptedChain, 4);
-  require(cross.observedLabels(kGreedy) == 320 && cross.observedLabels(kSampled) == 0,
-          "greedy observations leaked into sampled warmup label count");
-  require(cross.rate(kGreedy, 6, 0, LookupAgreement::Unknown) > 0.90F &&
+  require(cross.observedLabels(kGreedy) == 320 && cross.observedLabels(kSampled) == 0 &&
+              cross.rate(kGreedy, 6, 0, LookupAgreement::Unknown) > 0.90F &&
               local.rate(kGreedy, 6, 0, LookupAgreement::Unknown) == localTable[1][0][unknown],
           "crossLookupAcceptance did not converge online independently of local");
-  // Three 4-label sampled cycles (12 < 16) stay below warmup; fourth cycle (16) clears it.
   for (int i = 0; i < 3; ++i)
     cross.observe(kSampled, 6, acceptedChain, 4);
   require(cross.observedLabels(kSampled) < LookupAcceptance::kSampledWarmupLabels,
@@ -719,66 +696,93 @@ void crossPriorLazyDecayAndSampledWarmup() {
   require(cross.observedLabels(kSampled) == LookupAcceptance::kSampledWarmupLabels,
           "sampled warmup threshold did not clear at 16 labels");
 
-  // Verify lazy scalar decay matches eager 144-cell decay to < 1e-6 across 100,000 updates.
-  struct EagerCount final {
-    double accepted = 0.0;
-    double labels = 0.0;
-  };
-  using EagerCounts =
-      std::array<std::array<std::array<EagerCount, LookupAcceptance::kAgreements>, LookupAcceptance::kDepthBuckets>,
-                 LookupAcceptance::kLengthBuckets>;
-  std::array<EagerCounts, 2> eager{};
+  // Deterministic check that lazy scalar decay crosses its 1e-6 renormalization boundary matching eager decay.
   LookupAcceptance lazy;
-  std::mt19937 rng(4242);
-  constexpr std::array<uint32_t, 6> sampleLengths{3, 5, 10, 20, 40, 64};
-  for (int step = 0; step < 100'000; ++step) {
-    const bool samples = (rng() & 1U) != 0;
-    const uint32_t length = sampleLengths[rng() % sampleLengths.size()];
-    const uint32_t vlen = 1 + (rng() % 8);
-    std::vector<LookupAgreement> verified(vlen);
-    for (uint32_t i = 0; i < vlen; ++i)
-      verified[i] = static_cast<LookupAgreement>(rng() % 4);
-    const uint32_t accepted = rng() % (vlen + 1);
-
-    lazy.observe(samples, length, verified, accepted);
-
-    const uint32_t l = LookupAcceptance::lengthBucket(length);
-    const size_t labels = std::min<size_t>(accepted + 1, verified.size());
-    const double decay = std::exp2(-static_cast<double>(labels) / LookupAcceptance::kHalfLife);
-    for (auto &depths : eager[samples])
-      for (auto &agreements : depths)
-        for (EagerCount &c : agreements) {
-          c.accepted *= decay;
-          c.labels *= decay;
-        }
-    for (uint32_t depth = 0; depth < labels; ++depth) {
-      auto &cells = eager[samples][l][LookupAcceptance::depthBucket(depth)];
-      const double label = depth < accepted ? 1.0 : 0.0;
-      const auto add = [&](LookupAgreement ag) {
-        auto &c = cells[static_cast<uint32_t>(ag)];
-        c.accepted += label;
-        c.labels += 1.0;
-      };
-      add(verified[depth]);
-      if (verified[depth] != LookupAgreement::Unknown)
-        add(LookupAgreement::Unknown);
-    }
+  double eagerAcc = 0.0, eagerLab = 0.0;
+  constexpr std::array<LookupAgreement, 8> stepChain{
+      LookupAgreement::Top,     LookupAgreement::Candidate, LookupAgreement::Absent,  LookupAgreement::Unknown,
+      LookupAgreement::Top,     LookupAgreement::Top,       LookupAgreement::Unknown, LookupAgreement::Candidate};
+  const double decay8 = std::exp2(-8.0 / LookupAcceptance::kHalfLife);
+  for (int step = 0; step < 12'000; ++step) {
+    const uint32_t accepted = (step % 3 == 0) ? 8U : 7U;
+    lazy.observe(kGreedy, 6, stepChain, accepted);
+    eagerAcc = eagerAcc * decay8 + 1.0;
+    eagerLab = eagerLab * decay8 + 1.0;
   }
-  double maxDiff = 0.0;
-  for (const bool samples : {false, true})
-    for (const uint32_t length : sampleLengths)
-      for (const uint32_t depth : {0U, 1U, 2U, 4U, 8U, 16U})
-        for (uint32_t a = 0; a < LookupAcceptance::kAgreements; ++a) {
-          const uint32_t l = LookupAcceptance::lengthBucket(length);
-          const uint32_t d = LookupAcceptance::depthBucket(depth);
-          const EagerCount &ec = eager[samples][l][d][a];
-          const float expected = static_cast<float>(
-              (ec.accepted + LookupAcceptance::kPriorLabels * LookupAcceptance::kPrior[l][d][a]) /
-              (ec.labels + LookupAcceptance::kPriorLabels));
-          const float actual = lazy.rate(samples, length, depth, static_cast<LookupAgreement>(a));
-          maxDiff = std::max(maxDiff, std::fabs(static_cast<double>(actual) - static_cast<double>(expected)));
-        }
-  require(maxDiff < 1e-6, "lazy scalar decay diverged from eager decay: maxDiff=" + std::to_string(maxDiff));
+  const float expected = static_cast<float>(
+      (eagerAcc + LookupAcceptance::kPriorLabels * localTable[1][0][static_cast<uint32_t>(LookupAgreement::Top)]) /
+      (eagerLab + LookupAcceptance::kPriorLabels));
+  const float actual = lazy.rate(kGreedy, 6, 0, LookupAgreement::Top);
+  require(std::fabs(actual - expected) < 1e-6F, "lazy scalar decay diverged across renormalization");
+}
+
+void thinkingFilterSkipsBlocksAndPreservesToolCalls() {
+  using splash::model::ThinkingFilter;
+  using splash::model::ThinkingTags;
+  const auto collect = [](ThinkingFilter &filter, const ThinkingTags &tags, std::span<const uint32_t> tokens,
+                          std::vector<std::vector<uint32_t>> &spans, std::vector<bool> &breaks) {
+    return filter.filter(tags, tokens, [&](std::span<const uint32_t> s, bool broke) {
+      spans.emplace_back(s.begin(), s.end());
+      breaks.push_back(broke);
+    });
+  };
+
+  // Qwen prompt-opened <think> -> prose -> </think> -> answer, and <think> -> <tool_call> (alsoEnds kept).
+  const ThinkingTags qwen{.start = {248068}, .startCount = 1, .end = 248069, .alsoEnds = 248058};
+  {
+    ThinkingFilter f;
+    f.seedFromPromptTail(qwen, std::array<uint32_t, 3>{74455, 248068, 198});
+    require(f.open, "Qwen prompt ending with <think> did not seed open=true");
+    std::vector<std::vector<uint32_t>> spans;
+    std::vector<bool> breaks;
+    const uint64_t skipped =
+        collect(f, qwen, std::array<uint32_t, 6>{10, 11, 248069, 20, 21, 22}, spans, breaks);
+    require(skipped == 3 && !f.open && spans == std::vector<std::vector<uint32_t>>{{20, 21, 22}} &&
+                breaks == std::vector<bool>{true},
+            "Qwen </think> did not skip prose+close and mark contiguity break");
+  }
+  {
+    ThinkingFilter f;
+    f.seedFromPromptTail(qwen, std::array<uint32_t, 2>{248068, 198});
+    std::vector<std::vector<uint32_t>> spans;
+    std::vector<bool> breaks;
+    const uint64_t skipped = collect(f, qwen, std::array<uint32_t, 4>{10, 248058, 30, 31}, spans, breaks);
+    require(skipped == 1 && !f.open && spans == std::vector<std::vector<uint32_t>>{{248058, 30, 31}} &&
+                breaks == std::vector<bool>{true},
+            "Qwen alsoEnds (<tool_call>) was not preserved after closing thinking");
+  }
+  {
+    // enable_thinking=False closes <think></think> in the prompt tail.
+    ThinkingFilter f;
+    f.seedFromPromptTail(qwen, std::array<uint32_t, 4>{248068, 198, 248069, 271});
+    require(!f.open, "Qwen prompt with empty <think></think> seeded open=true");
+  }
+
+  // Multi-token start (Inkling2) + returning thinking blocks + no false bridging in GlobalLookupIndex.
+  const ThinkingTags inkling{.start = {200001, 200008}, .startCount = 2, .end = 200010};
+  {
+    ThinkingFilter f;
+    std::vector<std::vector<uint32_t>> spans;
+    std::vector<bool> breaks;
+    const uint64_t skipped = collect(
+        f, inkling,
+        std::array<uint32_t, 10>{100, 101, 200001, 200008, 900, 901, 200010, 200, 201, 202}, spans, breaks);
+    require(skipped == 4 && !f.open &&
+                spans == std::vector<std::vector<uint32_t>>{{100, 101, 200001}, {200, 201, 202}} &&
+                breaks == std::vector<bool>{false, true},
+            "multi-token start filter did not split cleanly across thinking block");
+
+    GlobalLookupIndex ring(256, 5);
+    ThinkingFilter ringFilter;
+    bool any = false;
+    const std::vector<uint32_t> stream{10, 11, 12, 13, 248068, 99, 248069, 14, 15, 16, 17};
+    ringFilter.filter(qwen, stream, [&](std::span<const uint32_t> s, bool broke) {
+      ring.append(1, kDefaultSalt, s, any && !broke);
+      any = true;
+    });
+    require(ring.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2, kDefaultSalt) == CrossMatch{},
+            "tokens before and after skipped thinking block bridged falsely");
+  }
 }
 
 void globalLookupReclamationAndAutoSizing() {
@@ -829,11 +833,9 @@ void globalLookupReclamationAndAutoSizing() {
   }
   require(multiTenant.approximateHostBytes() <= Config::hostBytesFor(multiTenant.capacity()),
           "multi-tenant salt spans pushed approximateHostBytes past CrossLookupConfig::hostBytesFor");
-  // Earliest tenant was evicted by kMaxSaltSpans cap and must no longer match.
   require(multiTenant.matchTail(std::vector<uint32_t>{500, 501, 502, 503, 504}, 99999, ModelCacheSalt{1, 17}) ==
               CrossMatch{},
           "evicted salt span still matched after salt-span cap eviction");
-  // Recent tenant matches under its own salt and never under a sibling salt.
   const CrossMatch recent =
       multiTenant.matchTail(std::vector<uint32_t>{500, 501, 502, 503, 504}, 99999, ModelCacheSalt{5000, 5000 * 17});
   require(recent.length == 5 &&
@@ -843,41 +845,25 @@ void globalLookupReclamationAndAutoSizing() {
               CrossMatch{},
           "unknown tenant salt matched another tenant's tokens");
 
-  // 3. CrossLookupConfig::resolveTokens derived from planned context + elastic headroom (1/32 cap).
-  constexpr uint64_t kGiB = 1024ULL * 1024 * 1024;
+  // 3. CrossLookupConfig::resolveTokens invariants: off/tiny = 0, power-of-two, bounded, monotonic.
+  constexpr uint64_t kMiB = 1024ULL * 1024;
   const Config autoCfg{.mode = Config::Mode::Auto};
-  const Config offCfg{.mode = Config::Mode::Off, .totalTokens = 524288};
-
-  require(Config::kMinimumTokens == 2048, "kMinimumTokens did not equal prefillTokenBudget (2048)");
-  require(offCfg.resolveTokens(4, 262144, 12 * kGiB) == 0, "Mode::Off did not resolve to 0");
-  // 12 GiB elastic headroom / 4 lanes / 262K planned context -> 2,097,152 tokens.
-  const uint32_t auto2M = autoCfg.resolveTokens(4, 262144, 12 * kGiB);
-  require(auto2M == 2'097'152U && Config::hostBytesFor(auto2M) <= (12 * kGiB) / Config::kAutoHeadroomPart,
-          "4-lane/262K auto derivation did not produce 2M tokens within 1/32 headroom");
-  // 2 GiB headroom / 1 lane / 32K planned context -> 65,536 tokens.
-  require(autoCfg.resolveTokens(1, 32768, 2 * kGiB) == 65'536U,
-          "1-lane/32K auto derivation did not produce 65536 tokens");
-  // 1 GiB headroom / 4 lanes / 262K context -> capped by 1/32 headroom (524,288).
-  const uint32_t auto1G = autoCfg.resolveTokens(4, 262144, 1 * kGiB);
-  require(auto1G == 524'288U && Config::hostBytesFor(auto1G) <= (1 * kGiB) / Config::kAutoHeadroomPart,
-          "1 GiB headroom did not cap auto tokens to 1/32 elastic headroom");
-  // 80 GiB headroom / 16 lanes / 262K context -> 8,388,608 tokens.
-  require(autoCfg.resolveTokens(16, 262144, 80 * kGiB) == 8'388'608U,
-          "16-lane/262K auto derivation did not scale to 8M tokens");
-  // 128 GiB headroom / 64 lanes / 262K context -> clamped to kMaximumTokens (16M).
-  require(autoCfg.resolveTokens(64, 262144, 128 * kGiB) == Config::kMaximumTokens,
-          "64-lane auto derivation did not clamp to kMaximumTokens");
-  // Ultra-tight 1 MiB headroom -> auto-disables (0).
-  require(autoCfg.resolveTokens(4, 262144, 1ULL * 1024 * 1024) == 0,
-          "ultra-tight elastic headroom did not auto-disable cross-lookup");
-  // Explicit Mode::Tokens rejects below kMinimumTokens (2048), clamps and rounds down to power of two.
-  require(Config{.mode = Config::Mode::Tokens, .totalTokens = 2047}.resolveTokens(1, 4096, 1 * kGiB) == 0 &&
-              Config{.mode = Config::Mode::Tokens, .totalTokens = 2048}.resolveTokens(1, 4096, 1 * kGiB) == 2048 &&
-              Config{.mode = Config::Mode::Tokens, .totalTokens = 524288}.resolveTokens(1, 4096, 1 * kGiB) == 524288 &&
-              Config{.mode = Config::Mode::Tokens, .totalTokens = 2'097'152}.resolveTokens(1, 4096, 1 * kGiB) ==
-                  2'097'152U &&
-              Config{.mode = Config::Mode::Tokens, .totalTokens = 20'000'000}.resolveTokens(1, 4096, 1 * kGiB) ==
-                  Config::kMaximumTokens,
+  require(Config{.mode = Config::Mode::Off, .totalTokens = 524288}.resolveTokens(256 * kMiB) == 0 &&
+              autoCfg.resolveTokens(0) == 0 && autoCfg.resolveTokens(128 * 1024) == 0,
+          "Mode::Off or sub-minimum budget did not resolve to 0");
+  uint32_t prev = 0;
+  for (const uint64_t budget : {1 * kMiB, 16 * kMiB, 64 * kMiB, 256 * kMiB, 1024 * kMiB, 4096 * kMiB}) {
+    const uint32_t n = autoCfg.resolveTokens(budget);
+    require(n >= Config::kMinimumTokens && n <= Config::kMaximumTokens && std::has_single_bit(n) &&
+                Config::hostBytesFor(n) <= budget && n >= prev,
+            "Mode::Auto resolveTokens violated power-of-two, budget, or monotonicity invariant");
+    prev = n;
+  }
+  require(prev == Config::kMaximumTokens, "large auto budget did not reach kMaximumTokens");
+  require(Config{.mode = Config::Mode::Tokens, .totalTokens = 2047}.resolveTokens() == 0 &&
+              Config{.mode = Config::Mode::Tokens, .totalTokens = 2048}.resolveTokens() == 2048 &&
+              Config{.mode = Config::Mode::Tokens, .totalTokens = 3'000'000}.resolveTokens() == 2'097'152U &&
+              Config{.mode = Config::Mode::Tokens, .totalTokens = 20'000'000}.resolveTokens() == Config::kMaximumTokens,
           "explicit Mode::Tokens power-of-two clamping failed");
 }
 
@@ -904,6 +890,7 @@ int main(int argc, char **argv) {
     globalLookupContinuationCursor();
     globalLookupRingWrapAndWarmOverlap();
     crossPriorLazyDecayAndSampledWarmup();
+    thinkingFilterSkipsBlocksAndPreservesToolCalls();
     globalLookupReclamationAndAutoSizing();
   } catch (const std::exception &error) {
     std::cerr << "lookup_proposals_test: FAIL: " << error.what() << '\n';

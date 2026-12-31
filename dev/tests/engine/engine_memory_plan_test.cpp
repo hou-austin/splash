@@ -1812,18 +1812,18 @@ TEST(CrossLookupMemoryBudget) {
               cross.describe().find("cross-session lookup index:") != std::string::npos,
           "enabled cross-lookup bytes missing from memory plan JSON or description");
 
-  // Tight-RAM auto safety: deriving auto tokens from surplus above minimumDynamicBytes never fails a valid plan.
+  // Tight-RAM auto safety: deriving auto tokens directly from surplus above minimumDynamicBytes never fails a valid plan.
   const uint64_t tightLimit = base.minimumRequiredBytes + 4 * kMiB;
   const EngineMemoryPlan tightBase = test::requireMemoryPlan(device(), disabled, tightLimit);
   const uint64_t surplus =
       tightBase.breakdown().dynamicBudgetBytes > tightBase.breakdown().minimumDynamicBytes
           ? tightBase.breakdown().dynamicBudgetBytes - tightBase.breakdown().minimumDynamicBytes
           : 0;
-  const uint64_t autoHeadroom =
-      std::min(tightBase.breakdown().dynamicBudgetBytes, surplus * splash::model::CrossLookupConfig::kAutoHeadroomPart);
+  const uint64_t autoBudgetBytes =
+      std::min(surplus, tightBase.breakdown().dynamicBudgetBytes / splash::model::CrossLookupConfig::kAutoHeadroomPart);
   const uint32_t autoTokens =
       splash::model::CrossLookupConfig{.mode = splash::model::CrossLookupConfig::Mode::Auto}.resolveTokens(
-          tightBase.breakdown().maximumBatchWidth, tightBase.maximumContextTokens(), autoHeadroom);
+          autoBudgetBytes);
   ModelMemoryProfile tightAuto = disabled;
   tightAuto.footprint.crossLookupTokens = autoTokens;
   tightAuto.footprint.crossLookupBytes = splash::model::CrossLookupConfig::hostBytesFor(autoTokens);

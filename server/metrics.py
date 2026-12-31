@@ -229,7 +229,6 @@ OPTIONAL_PROMETHEUS_SERIES = {
     "splash_cross_lookup_capacity_tokens": ("cross_lookup", "capacity_tokens"),
     "splash_cross_lookup_ring_tokens": ("cross_lookup", "ring_tokens"),
     "splash_cross_lookup_host_bytes": ("cross_lookup", "host_bytes"),
-    "splash_cross_lookup_reclaimed_total": ("cross_lookup", "reclaimed"),
     "splash_cross_lookup_skipped_thinking_tokens_total": (
         "cross_lookup",
         "skipped_thinking_tokens",
@@ -240,15 +239,6 @@ OPTIONAL_PROMETHEUS_SERIES = {
     "splash_cross_lookup_draft_skipped_cycles_total": (
         "cross_lookup",
         "draft_skipped_cycles",
-    ),
-    "splash_local_lookup_cycles_total": ("cross_lookup", "local_cycles"),
-    "splash_local_lookup_proposed_tokens_total": (
-        "cross_lookup",
-        "local_proposed_tokens",
-    ),
-    "splash_local_lookup_accepted_tokens_total": (
-        "cross_lookup",
-        "local_accepted_tokens",
     ),
 }
 

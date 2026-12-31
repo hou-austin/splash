@@ -86,36 +86,28 @@ class StatusContractTests(unittest.TestCase):
             "capacity_tokens": 2097152,
             "ring_tokens": 150000,
             "host_bytes": 92274944,
-            "reclaimed": 1,
             "skipped_thinking_tokens": 4200,
             "cycles": 12,
             "proposed_tokens": 90,
             "accepted_tokens": 64,
             "draft_skipped_cycles": 3,
-            "local_cycles": 40,
-            "local_proposed_tokens": 200,
-            "local_accepted_tokens": 160,
         }
         lines = prometheus_metrics(status).splitlines()
-        self.assertIn("# TYPE splash_cross_lookup_capacity_tokens gauge", lines)
-        self.assertIn("splash_cross_lookup_capacity_tokens 2097152", lines)
-        self.assertIn("# TYPE splash_cross_lookup_ring_tokens gauge", lines)
-        self.assertIn("splash_cross_lookup_ring_tokens 150000", lines)
-        self.assertIn("splash_cross_lookup_host_bytes 92274944", lines)
-        self.assertIn("# TYPE splash_cross_lookup_reclaimed_total counter", lines)
-        self.assertIn("splash_cross_lookup_reclaimed_total 1", lines)
-        self.assertIn(
-            "# TYPE splash_cross_lookup_skipped_thinking_tokens_total counter", lines
-        )
-        self.assertIn("splash_cross_lookup_skipped_thinking_tokens_total 4200", lines)
-        self.assertIn("# TYPE splash_cross_lookup_cycles_total counter", lines)
-        self.assertIn("splash_cross_lookup_cycles_total 12", lines)
-        self.assertIn("splash_cross_lookup_proposed_tokens_total 90", lines)
-        self.assertIn("splash_cross_lookup_accepted_tokens_total 64", lines)
-        self.assertIn("splash_cross_lookup_draft_skipped_cycles_total 3", lines)
-        self.assertIn("splash_local_lookup_cycles_total 40", lines)
-        self.assertIn("splash_local_lookup_proposed_tokens_total 200", lines)
-        self.assertIn("splash_local_lookup_accepted_tokens_total 160", lines)
+        for expected in (
+            "# TYPE splash_cross_lookup_capacity_tokens gauge",
+            "splash_cross_lookup_capacity_tokens 2097152",
+            "# TYPE splash_cross_lookup_ring_tokens gauge",
+            "splash_cross_lookup_ring_tokens 150000",
+            "splash_cross_lookup_host_bytes 92274944",
+            "# TYPE splash_cross_lookup_skipped_thinking_tokens_total counter",
+            "splash_cross_lookup_skipped_thinking_tokens_total 4200",
+            "# TYPE splash_cross_lookup_cycles_total counter",
+            "splash_cross_lookup_cycles_total 12",
+            "splash_cross_lookup_proposed_tokens_total 90",
+            "splash_cross_lookup_accepted_tokens_total 64",
+            "splash_cross_lookup_draft_skipped_cycles_total 3",
+        ):
+            self.assertIn(expected, lines)
 
     def test_every_metric_has_its_type_before_its_samples(self):
         # Without a type a counter's rate() holds no reset rule.

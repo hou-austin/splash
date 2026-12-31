@@ -188,6 +188,91 @@ private:
   std::optional<AwakeClock::time_point> reclaimCooldownUntil_;
 };
 
+// Zero-allocation passive filter that skips thinking-block tokens when ingesting into the shared ring,
+// keeping non-thinking output and tool-call openings (`alsoEnds`) intact without bridging across skips.
+struct ThinkingFilter final {
+  bool open = false;
+  bool broke = false;
+  uint8_t startMatched = 0;
+
+  void seedFromPromptTail(const ThinkingTags &tags, std::span<const uint32_t> promptTail) noexcept {
+    open = false;
+    broke = false;
+    startMatched = 0;
+    if (!tags.enabled())
+      return;
+    for (const uint32_t tok : promptTail) {
+      if (open) {
+        if (tok == tags.end || (tags.alsoEnds != ThinkingTags::kNoToken && tok == tags.alsoEnds))
+          open = false;
+      } else if (tok == tags.start[startMatched]) {
+        if (++startMatched == tags.startCount) {
+          open = true;
+          startMatched = 0;
+        }
+      } else {
+        startMatched = (tok == tags.start[0]) ? 1 : 0;
+      }
+    }
+  }
+
+  template <class EmitSpan>
+  uint64_t filter(const ThinkingTags &tags, std::span<const uint32_t> tokens, EmitSpan &&emitSpan) {
+    if (tokens.empty())
+      return 0;
+    if (!tags.enabled()) {
+      emitSpan(tokens, false);
+      return 0;
+    }
+    uint64_t skipped = 0;
+    size_t runStart = 0;
+    size_t runLen = 0;
+    const auto flush = [&] {
+      if (!runLen)
+        return;
+      emitSpan(tokens.subspan(runStart, runLen), broke);
+      broke = false;
+      runLen = 0;
+    };
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      const uint32_t tok = tokens[i];
+      if (open) {
+        if (tok == tags.end) {
+          open = false;
+          ++skipped;
+          broke = true;
+        } else if (tags.alsoEnds != ThinkingTags::kNoToken && tok == tags.alsoEnds) {
+          open = false;
+          broke = true;
+          runStart = i;
+          runLen = 1;
+        } else {
+          ++skipped;
+          broke = true;
+        }
+        continue;
+      }
+      if (tok == tags.start[startMatched]) {
+        if (++startMatched == tags.startCount) {
+          flush();
+          open = true;
+          startMatched = 0;
+          ++skipped;
+          broke = true;
+          continue;
+        }
+      } else {
+        startMatched = (tok == tags.start[0]) ? 1 : 0;
+      }
+      if (!runLen)
+        runStart = i;
+      ++runLen;
+    }
+    flush();
+    return skipped;
+  }
+};
+
 // How a lookup token compares with the draft's candidates at its depth.
 enum class LookupAgreement : uint8_t {
   Top,
@@ -246,45 +331,22 @@ public:
         {1.000F, 0.990F, 0.981F, 0.998F},
         {1.000F, 0.993F, 0.986F, 0.999F}}},
   }};
-  // More conservative prior for cross-session matches: weaker at short lengths 3-7, converging at 16-64.
-  static constexpr Table kCrossPrior{{
-      {{{0.900F, 0.110F, 0.055F, 0.250F},
-        {0.910F, 0.160F, 0.100F, 0.320F},
-        {0.920F, 0.260F, 0.230F, 0.420F},
-        {0.925F, 0.320F, 0.300F, 0.480F},
-        {0.920F, 0.300F, 0.260F, 0.520F},
-        {0.930F, 0.350F, 0.310F, 0.580F}}},
-      {{{0.930F, 0.150F, 0.080F, 0.400F},
-        {0.940F, 0.220F, 0.140F, 0.480F},
-        {0.950F, 0.360F, 0.340F, 0.580F},
-        {0.950F, 0.440F, 0.430F, 0.640F},
-        {0.945F, 0.410F, 0.380F, 0.680F},
-        {0.950F, 0.460F, 0.430F, 0.740F}}},
-      {{{0.960F, 0.230F, 0.120F, 0.650F},
-        {0.968F, 0.320F, 0.220F, 0.720F},
-        {0.974F, 0.500F, 0.490F, 0.780F},
-        {0.974F, 0.610F, 0.620F, 0.820F},
-        {0.970F, 0.560F, 0.510F, 0.850F},
-        {0.975F, 0.610F, 0.570F, 0.890F}}},
-      {{{0.982F, 0.300F, 0.195F, 0.820F},
-        {0.986F, 0.410F, 0.335F, 0.860F},
-        {0.989F, 0.620F, 0.665F, 0.900F},
-        {0.989F, 0.740F, 0.800F, 0.920F},
-        {0.987F, 0.675F, 0.675F, 0.935F},
-        {0.989F, 0.730F, 0.730F, 0.955F}}},
-      {{{0.994F, 0.630F, 0.420F, 0.920F},
-        {0.995F, 0.735F, 0.605F, 0.940F},
-        {0.996F, 0.865F, 0.860F, 0.960F},
-        {0.996F, 0.918F, 0.925F, 0.970F},
-        {0.995F, 0.890F, 0.860F, 0.975F},
-        {0.996F, 0.912F, 0.888F, 0.985F}}},
-      {{{0.999F, 0.950F, 0.850F, 0.990F},
-        {0.999F, 0.968F, 0.922F, 0.993F},
-        {1.000F, 0.985F, 0.978F, 0.995F},
-        {1.000F, 0.991F, 0.989F, 0.996F},
-        {1.000F, 0.988F, 0.978F, 0.997F},
-        {1.000F, 0.991F, 0.984F, 0.998F}}},
-  }};
+  // Derived from kPrior by dampening short cross-session matches (lengths 3-15) so spurious collisions
+  // never skip drafting, while converging to kPrior at lengths 32-64.
+  static constexpr Table kCrossPrior = []() constexpr noexcept {
+    constexpr std::array<float, kLengthBuckets> kLengthScale{0.40F, 0.55F, 0.78F, 0.92F, 0.98F, 1.00F};
+    Table table = kPrior;
+    for (uint32_t l = 0; l < kLengthBuckets; ++l) {
+      const float scale = kLengthScale[l];
+      const float topScale = 0.93F + 0.07F * scale;
+      for (uint32_t d = 0; d < kDepthBuckets; ++d) {
+        table[l][d][0] *= topScale;
+        for (uint32_t a = 1; a < kAgreements; ++a)
+          table[l][d][a] *= scale;
+      }
+    }
+    return table;
+  }();
   // In labels: the table's weight per cell, and the age at which a label weighs half.
   static constexpr double kPriorLabels = 4.0;
   static constexpr double kHalfLife = 4096.0;

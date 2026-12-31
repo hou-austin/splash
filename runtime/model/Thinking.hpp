@@ -55,18 +55,15 @@ struct Thinking final {
 }
 
 // Commits a step's selected tokens, in order; `read` and `pending` came before them. A block that
-// closes leaves its unspent thinking tokens to the next. Returns a bitmask where bit `i` is set iff
-// `selected[i]` belongs to a thinking block (opening, prose, closing end, or `alsoEnds`).
-inline uint32_t commitThinking(std::optional<Thinking> &thinking, uint32_t flags, ConstraintMode constraint,
-                               std::span<const uint32_t> read, std::optional<uint32_t> pending,
-                               std::span<const uint32_t> selected) {
+// closes leaves its unspent thinking tokens to the next.
+inline void commitThinking(std::optional<Thinking> &thinking, uint32_t flags, ConstraintMode constraint,
+                           std::span<const uint32_t> read, std::optional<uint32_t> pending,
+                           std::span<const uint32_t> selected) {
   const bool returns = (flags & RequestThinkingReturns) != 0;
   const bool header = (flags & RequestThinkingHeader) != 0;
-  uint32_t thinkingMask = 0;
   for (size_t at = 0; at < selected.size() && thinking; ++at) {
     const uint32_t token = selected[at];
     ThinkingBudget &budget = thinking->budget;
-    const bool wasOpen = thinking->open;
     if (!thinking->open && returns) {
       thinking->open = header ? tokensEndWith(read, pending, selected.first(at + 1), budget.start)
                               : token == budget.start.back();
@@ -88,11 +85,7 @@ inline uint32_t commitThinking(std::optional<Thinking> &thinking, uint32_t flags
     } else if (!thinkingEndWaits(*thinking, constraint)) {
       throw std::logic_error("thinking went past its budget");
     }
-    const bool nowOpen = thinking && thinking->open;
-    if ((wasOpen || nowOpen) && at < 32)
-      thinkingMask |= uint32_t{1} << at;
   }
-  return thinkingMask;
 }
 
 // Sets `policy`'s thinking cutoff and excluded token: with n thinking tokens left, row n of the

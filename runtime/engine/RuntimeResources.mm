@@ -629,9 +629,7 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
     }
   if (config.verifyRows != model::VerifyRows::All &&
       config.crossLookup.mode == model::CrossLookupConfig::Mode::Tokens) {
-    const uint32_t tokens =
-        config.crossLookup.resolveTokens(lanes, capabilities.maximumContextTokens, hardBudgetBytes);
-    inputs.fixedBytes += model::CrossLookupConfig::hostBytesFor(tokens);
+    inputs.fixedBytes += model::CrossLookupConfig::hostBytesFor(config.crossLookup.resolveTokens());
   }
   return inputs;
 }
@@ -748,7 +746,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     footprint.restoreStateBytes = stateBytes;
     const bool crossAllowed = config.verifyRows != model::VerifyRows::All;
     if (crossAllowed && config.crossLookup.mode == model::CrossLookupConfig::Mode::Tokens) {
-      footprint.crossLookupTokens = config.crossLookup.resolveTokens(in.lanes, 0, 0);
+      footprint.crossLookupTokens = config.crossLookup.resolveTokens();
       footprint.crossLookupBytes = model::CrossLookupConfig::hostBytesFor(footprint.crossLookupTokens);
     }
     // A lane's command writes a group where experts stream. The profile takes --max-context, not a relaunch's.
@@ -779,15 +777,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
             std::max(requiredDynamic, baseBudget.laneStateBytes + baseBudget.cachedStatesBytes + askedKv);
       }
       const uint64_t surplus = saturatingSubtract(baseBudget.dynamicBudgetBytes, requiredDynamic);
-      const uint64_t maxAutoHeadroom =
-          surplus <= std::numeric_limits<uint64_t>::max() / model::CrossLookupConfig::kAutoHeadroomPart
-              ? surplus * model::CrossLookupConfig::kAutoHeadroomPart
-              : std::numeric_limits<uint64_t>::max();
-      const uint64_t autoHeadroom = std::min(baseBudget.dynamicBudgetBytes, maxAutoHeadroom);
-      const uint64_t plannedContext = requestedContextTokens
-                                          ? std::min<uint64_t>(requestedContextTokens, base.maximumContextTokens())
-                                          : base.maximumContextTokens();
-      for (uint32_t candidate = config.crossLookup.resolveTokens(in.lanes, plannedContext, autoHeadroom);
+      const uint64_t autoBudgetBytes =
+          std::min(surplus, baseBudget.dynamicBudgetBytes / model::CrossLookupConfig::kAutoHeadroomPart);
+      for (uint32_t candidate = config.crossLookup.resolveTokens(autoBudgetBytes);
            candidate >= model::CrossLookupConfig::kMinimumTokens; candidate >>= 1) {
         ModelMemoryProfile withCrossProfile = modelProfile;
         withCrossProfile.footprint.crossLookupTokens = candidate;

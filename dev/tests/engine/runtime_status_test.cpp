@@ -1167,21 +1167,16 @@ void testCrossLookupStatus() {
   status.sample.telemetry.crossLookupCapacityTokens = 2'097'152;
   status.sample.telemetry.crossLookupRingTokens = 150'000;
   status.sample.telemetry.crossLookupHostBytes = 92'274'944;
-  status.sample.telemetry.crossLookupReclaimedCount = 1;
   status.sample.telemetry.crossLookupSkippedThinkingTokens = 4'200;
   status.sample.telemetry.crossLookupCycles = 12;
   status.sample.telemetry.crossLookupProposedTokens = 90;
   status.sample.telemetry.crossLookupAcceptedTokens = 64;
   status.sample.telemetry.crossLookupDraftSkippedCycles = 3;
-  status.sample.telemetry.localLookupCycles = 40;
-  status.sample.telemetry.localLookupProposedTokens = 200;
-  status.sample.telemetry.localLookupAcceptedTokens = 160;
   const std::string json = status.json();
   require(json.find("\"cross_lookup\":{\"capacity_tokens\":2097152,\"ring_tokens\":150000,"
-                    "\"host_bytes\":92274944,\"reclaimed\":1,\"skipped_thinking_tokens\":4200,"
+                    "\"host_bytes\":92274944,\"skipped_thinking_tokens\":4200,"
                     "\"cycles\":12,\"proposed_tokens\":90,\"accepted_tokens\":64,"
-                    "\"draft_skipped_cycles\":3,\"local_cycles\":40,\"local_proposed_tokens\":200,"
-                    "\"local_accepted_tokens\":160}") != std::string::npos,
+                    "\"draft_skipped_cycles\":3}") != std::string::npos,
           "enabled cross-lookup telemetry was not serialized into /status: " + json);
 }
 

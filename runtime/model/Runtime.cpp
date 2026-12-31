@@ -319,6 +319,9 @@ struct Runtime::Impl {
     // Prompt/decode prefix offset already ingested into the engine-wide cross-session lookup index.
     uint64_t globalIngested = 0;
     bool globalIngestedAny = false;
+    // Passive thinking-block filters for shared-ring ingestion across prompt chunks and decode steps.
+    ThinkingFilter promptThinking{};
+    ThinkingFilter decodeThinking{};
     // Chances of the anchor's children in its latest draft tree, best first. `joined` are those on the lookup
     // chain's path; they count only in a cycle without a host chain.
     struct Chances final {
@@ -469,6 +472,7 @@ struct Runtime::Impl {
   // How often lookup chains are accepted, taught by every unconstrained request under --verify-rows auto.
   LookupAcceptance lookupAcceptance;
   CrossLookupConfig crossLookupConfig;
+  ThinkingTags thinkingTags{};
   GlobalLookupIndex globalLookup;
   LookupAcceptance crossLookupAcceptance{LookupAcceptance::kCrossPrior};
   ops::AneFfn *aneFfn;
@@ -647,6 +651,7 @@ struct Runtime::Impl {
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         crossLookupConfig(effectiveCrossLookup(value)),
+        thinkingTags(model.descriptor.thinkingTags()),
         globalLookup(crossLookupConfig.enabled() ? crossLookupConfig.totalTokens : 0U),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(limitsWith(aneFfn)) {
@@ -1409,30 +1414,13 @@ struct Runtime::Impl {
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
     const bool crossIngest = crossLookupConfig.enabled() && entry.id < kWarmupId &&
                              entry.scoreTokens.empty() && entry.maxNewTokens >= 2;
-    const uint32_t thinkingMask =
-        commitThinking(entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken, tokens);
+    commitThinking(entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken, tokens);
     if (crossIngest) {
-      if (!thinkingMask) {
-        globalLookup.append(entry.id, entry.cacheSalt, tokens, entry.globalIngestedAny);
-        entry.globalIngestedAny = true;
-      } else {
-        // Skip thinking-block tokens in the shared ring so prose does not crowd out shared continuations;
-        // local per-request lookup still indexes every token.
-        for (size_t at = 0; at < tokens.size();) {
-          if (at < 32 && (thinkingMask & (uint32_t{1} << at))) {
-            ++counters.crossLookupSkippedThinkingTokens;
-            entry.globalIngestedAny = false;
-            ++at;
-            continue;
-          }
-          size_t end = at + 1;
-          while (end < tokens.size() && !(end < 32 && (thinkingMask & (uint32_t{1} << end))))
-            ++end;
-          globalLookup.append(entry.id, entry.cacheSalt, tokens.subspan(at, end - at), entry.globalIngestedAny);
-          entry.globalIngestedAny = true;
-          at = end;
-        }
-      }
+      counters.crossLookupSkippedThinkingTokens += entry.decodeThinking.filter(
+          thinkingTags, tokens, [&](std::span<const uint32_t> span, bool broke) {
+            globalLookup.append(entry.id, entry.cacheSalt, span, entry.globalIngestedAny && !broke);
+            entry.globalIngestedAny = true;
+          });
     }
     // The index already holds the previous anchor.
     if (entry.pendingToken) entry.tokens.push_back(*entry.pendingToken);
@@ -1455,18 +1443,21 @@ struct Runtime::Impl {
     if (end == entry.tokens.size() && entry.pendingToken && index.tokens().size() == end)
       index.append({&*entry.pendingToken, 1});
     if (crossLookupConfig.enabled() && entry.id < kWarmupId) {
+      const auto ingest = [&](std::span<const uint32_t> span, bool broke) {
+        globalLookup.append(entry.id, entry.cacheSalt, span, entry.globalIngestedAny && !broke);
+        entry.globalIngestedAny = true;
+      };
       if (entry.globalIngested < end) {
         const auto start = static_cast<size_t>(entry.globalIngested);
         const auto count = static_cast<size_t>(end - entry.globalIngested);
-        globalLookup.append(entry.id, entry.cacheSalt, std::span(entry.tokens).subspan(start, count),
-                            entry.globalIngestedAny);
+        counters.crossLookupSkippedThinkingTokens +=
+            entry.promptThinking.filter(thinkingTags, std::span(entry.tokens).subspan(start, count), ingest);
         entry.globalIngested = end;
-        entry.globalIngestedAny = true;
       }
       if (end == entry.tokens.size() && entry.pendingToken && entry.globalIngested == end) {
-        globalLookup.append(entry.id, entry.cacheSalt, {&*entry.pendingToken, 1}, entry.globalIngestedAny);
+        counters.crossLookupSkippedThinkingTokens +=
+            entry.promptThinking.filter(thinkingTags, {&*entry.pendingToken, 1}, ingest);
         entry.globalIngested = end + 1;
-        entry.globalIngestedAny = true;
       }
     }
   }
@@ -3023,11 +3014,6 @@ struct Runtime::Impl {
           }
         } else {
           lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
-          if (entry.id < kWarmupId) {
-            ++counters.localLookupCycles;
-            counters.localLookupProposedTokens += outcome.verified.size();
-            counters.localLookupAcceptedTokens += outcome.accepted;
-          }
         }
       }
     }
@@ -3383,6 +3369,7 @@ StateAdmission Runtime::resume(const ModelRequest &request) {
     entry.globalIngested =
         std::max<uint64_t>(entry.globalIngested, impl_->globalIngestStart(entry.tokens.size(), entry.restoredTokens));
     entry.globalIngestedAny = false;
+    entry.promptThinking = {};
     impl_->bindPenalties(entry, request.prompt);
   }
   rollback.committed = admission.granted();
@@ -3418,6 +3405,9 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.cacheSalt = request.cacheSalt;
   entry.globalIngested = impl_->globalIngestStart(entry.tokens.size(), entry.restoredTokens);
   entry.globalIngestedAny = false;
+  entry.promptThinking = {};
+  entry.decodeThinking.seedFromPromptTail(impl_->thinkingTags,
+                                          request.prompt.last(std::min<size_t>(request.prompt.size(), 16)));
   impl_->bindPenalties(entry, request.prompt);
   auto [_, inserted] = impl_->requests.emplace(request.id, std::move(entry));
   if (!inserted) {
@@ -4138,8 +4128,7 @@ uint64_t Runtime::releaseIdleBuffer(bool keepLane) noexcept {
 }
 
 void Runtime::releaseHostCaches() noexcept {
-  if (impl_->globalLookup.reclaimMemory())
-    ++impl_->counters.crossLookupReclaimedCount;
+  static_cast<void>(impl_->globalLookup.reclaimMemory());
 }
 
 std::optional<std::string>
