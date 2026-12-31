@@ -75,10 +75,14 @@ enum RequestFlag : uint32_t {
   // The start is a message header whose token before the last names the recipient. Needs RequestThinkingReturns and a
   // start of at least 2 tokens.
   RequestThinkingHeader = 1U << 4,
+  // Tracks thinking spans without capping thinking, changing sampling, or altering stop tokens. Needs a thinking
+  // budget and cannot combine with RequestStrictThinking. Bit 5 is the native protocol's kSpanFramesFlag.
+  RequestThinkingPassive = 1U << 6,
 };
 
 inline constexpr uint32_t kRequestFlagBits =
-    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns | RequestThinkingHeader;
+    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns | RequestThinkingHeader |
+    RequestThinkingPassive;
 
 // In the native request frame's order. The defaults select greedily and change no logits.
 struct SamplingParameters final {
@@ -730,21 +734,6 @@ inline constexpr uint64_t kLookupIndexTokenBytes = 89;
 inline constexpr uint64_t kGlobalLookupTokenBytes = 44;
 // Fixed host overhead of the cross-session ring: 64-token wraparound mirror tail + 4096 bounded salt spans (24 B each).
 inline constexpr uint64_t kGlobalLookupOverheadBytes = 64ULL * sizeof(uint32_t) + 4096ULL * 24ULL;
-
-// Passive per-family thinking tag IDs for skipping reasoning prose in the cross-session lookup ring.
-struct ThinkingTags final {
-  static constexpr uint32_t kMaxStart = 5;
-  static constexpr uint32_t kNoToken = std::numeric_limits<uint32_t>::max();
-  std::array<uint32_t, kMaxStart> start{};
-  uint8_t startCount = 0;
-  uint32_t end = kNoToken;
-  uint32_t alsoEnds = kNoToken;
-
-  [[nodiscard]] constexpr bool enabled() const noexcept {
-    return startCount > 0 && end != kNoToken;
-  }
-  bool operator==(const ThinkingTags &) const = default;
-};
 
 // Cross-session prompt lookup configuration for the shared circular ring index.
 struct CrossLookupConfig final {

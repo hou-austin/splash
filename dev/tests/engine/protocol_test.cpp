@@ -31,6 +31,7 @@ using splash::kNoMaskParent;
 using splash::RequestIgnoreEndOfSequence;
 using splash::RequestStrictThinking;
 using splash::RequestThinkingHeader;
+using splash::RequestThinkingPassive;
 using splash::RequestThinkingReturns;
 using splash::SamplingParameters;
 using splash::ThinkingBudget;
@@ -1100,7 +1101,11 @@ void testRequestFlags() {
   RequestFrame header = request;
   header.flags = RequestThinkingReturns | RequestThinkingHeader;
   CHECK(test, roundTrip(header) == header);
-  for (const uint32_t flags : {1U << 6, 1U << 31, 0xffffffffU}) {
+  // Passive thinking tracks spans without altering sampling or stop tokens, including with constraints.
+  RequestFrame passive = exampleRequest();
+  passive.flags = RequestThinkingPassive | RequestThinkingReturns | RequestThinkingHeader;
+  CHECK(test, roundTrip(passive) == passive);
+  for (const uint32_t flags : {1U << 7, 1U << 31, 0xffffffffU}) {
     RequestFrame undefined = request;
     undefined.flags = flags;
     expectRequestIssue(test, undefined, IssueCode::InvalidEnumValue);
@@ -1113,6 +1118,16 @@ void testRequestFlags() {
     score.flags = flag;
     expectRequestIssue(test, score, IssueCode::InvalidConstraint);
   }
+  RequestFrame passiveStrict = request;
+  passiveStrict.flags = RequestThinkingPassive | RequestStrictThinking;
+  expectRequestIssue(test, passiveStrict, IssueCode::InvalidConstraint);
+  RequestFrame passiveScore = exampleScoreRequest();
+  passiveScore.flags = RequestThinkingPassive;
+  expectRequestIssue(test, passiveScore, IssueCode::InvalidCount);
+  RequestFrame passiveNoBudget = request;
+  passiveNoBudget.flags = RequestThinkingPassive;
+  passiveNoBudget.thinkingBudget.reset();
+  expectRequestIssue(test, passiveNoBudget, IssueCode::InvalidCount);
   strict.thinkingBudget.reset();
   expectRequestIssue(test, strict, IssueCode::InvalidConstraint);
   returns.thinkingBudget->start.clear();

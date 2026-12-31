@@ -223,6 +223,10 @@ class RequestFlag(IntFlag):
     # The thinking opens with a header whose token before the last names the
     # recipient. Needs THINKING_RETURNS and a start of at least 2 tokens.
     THINKING_HEADER = 1 << 4
+    # Track thinking spans without capping thinking, changing sampling, or
+    # altering stop tokens. Needs a thinking budget and cannot combine with
+    # STRICT_THINKING. Bit 5 is _SPAN_FRAMES.
+    THINKING_PASSIVE = 1 << 6
 
 
 # Set by the request frame itself when some span holds more than one frame:

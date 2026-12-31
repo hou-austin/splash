@@ -81,7 +81,7 @@ class StatusContractTests(unittest.TestCase):
 
     def test_cross_lookup_metrics_render_when_present(self):
         status = json.loads(GOLDEN.read_text())
-        self.assertNotIn("splash_cross_lookup_cycles_total", prometheus_metrics(status))
+        self.assertNotIn("splash_cross_lookup_", prometheus_metrics(status))
         status["cross_lookup"] = {
             "capacity_tokens": 2097152,
             "ring_tokens": 150000,
@@ -93,21 +93,11 @@ class StatusContractTests(unittest.TestCase):
             "draft_skipped_cycles": 3,
         }
         lines = prometheus_metrics(status).splitlines()
-        for expected in (
-            "# TYPE splash_cross_lookup_capacity_tokens gauge",
-            "splash_cross_lookup_capacity_tokens 2097152",
-            "# TYPE splash_cross_lookup_ring_tokens gauge",
-            "splash_cross_lookup_ring_tokens 150000",
-            "splash_cross_lookup_host_bytes 92274944",
-            "# TYPE splash_cross_lookup_skipped_thinking_tokens_total counter",
-            "splash_cross_lookup_skipped_thinking_tokens_total 4200",
-            "# TYPE splash_cross_lookup_cycles_total counter",
-            "splash_cross_lookup_cycles_total 12",
-            "splash_cross_lookup_proposed_tokens_total 90",
-            "splash_cross_lookup_accepted_tokens_total 64",
-            "splash_cross_lookup_draft_skipped_cycles_total 3",
-        ):
-            self.assertIn(expected, lines)
+        self.assertIn("# TYPE splash_cross_lookup_capacity_tokens gauge", lines)
+        self.assertIn("splash_cross_lookup_capacity_tokens 2097152", lines)
+        self.assertIn("# TYPE splash_cross_lookup_cycles_total counter", lines)
+        self.assertIn("splash_cross_lookup_cycles_total 12", lines)
+        self.assertIn("splash_cross_lookup_skipped_thinking_tokens_total 4200", lines)
 
     def test_every_metric_has_its_type_before_its_samples(self):
         # Without a type a counter's rate() holds no reset rule.

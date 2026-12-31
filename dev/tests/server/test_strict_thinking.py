@@ -175,9 +175,13 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
                 runtime = fixtures.FakeRuntime()
                 self.send(self.harness(runtime, strict_thinking=mode), requests)
                 self.assertEqual(self.flags(runtime), expected)
-                # A budget of the whole output gives the engine the thinking's end.
+                # A budget of the whole output gives the engine the thinking's end;
+                # unbudgeted non-strict thinking carries a passive budget instead.
                 budgets = [
-                    request.frame.thinking_budget for request in runtime.requests
+                    None
+                    if request.frame.flags & wire.RequestFlag.THINKING_PASSIVE
+                    else request.frame.thinking_budget
+                    for request in runtime.requests
                 ]
                 self.assertEqual(
                     [each and each.tokens for each in budgets],

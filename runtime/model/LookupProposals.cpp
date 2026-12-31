@@ -153,13 +153,12 @@ std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept 
   return std::span(tokens_).subspan(begin, std::min<size_t>(count, tokens_.size() - begin));
 }
 
-GlobalLookupIndex::GlobalLookupIndex(uint32_t capacity, uint32_t minimumMatch)
+GlobalLookupIndex::GlobalLookupIndex(uint32_t capacity)
     : cap_(capacity >= 2 ? std::bit_floor(capacity) : 0),
       mask_(cap_ ? cap_ - 1 : 0),
       mirror_(std::min<uint32_t>(cap_, kMirrorTail)),
       buckets12_(cap_ / 2),
-      mask12_(buckets12_ ? buckets12_ - 1 : 0),
-      minimumMatch_(std::clamp(minimumMatch, kCrossMinimumMatch, kLongestMatch)) {}
+      mask12_(buckets12_ ? buckets12_ - 1 : 0) {}
 
 void GlobalLookupIndex::ensureAllocated() {
   if (!ring_.empty() || !cap_)
@@ -337,14 +336,14 @@ uint64_t GlobalLookupIndex::reclaimMemory(AwakeClock::time_point now) noexcept {
 GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint32_t> tail,
                                                            uint64_t excludeRequestId,
                                                            ModelCacheSalt salt) const noexcept {
-  if (!cap_ || ring_.empty() || head_ <= minimumMatch_ || tail.size() < minimumMatch_)
+  if (!cap_ || ring_.empty() || head_ <= kCrossMinimumMatch || tail.size() < kCrossMinimumMatch)
     return {};
   const size_t n = tail.size();
   const uint32_t maxTail = static_cast<uint32_t>(std::min<size_t>(n, kLongestMatch));
   uint32_t tailRun = 0;
   while (tailRun < maxTail && tail[n - 1 - tailRun] != kBoundarySentinel)
     ++tailRun;
-  if (tailRun < minimumMatch_)
+  if (tailRun < kCrossMinimumMatch)
     return {};
 
   const uint64_t oldest = oldestLivePos();
@@ -366,7 +365,7 @@ GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint3
         continue;
       const uint64_t maxValidBack = uint64_t{s.absPos} - oldest + 1;
       const uint32_t maxBack = static_cast<uint32_t>(std::min<uint64_t>(tailRun, maxValidBack));
-      if (maxBack < minimumMatch_ || maxBack < best.length)
+      if (maxBack < kCrossMinimumMatch || maxBack < best.length)
         continue;
 
       uint32_t common = 0;
@@ -376,7 +375,7 @@ GlobalLookupIndex::CrossMatch GlobalLookupIndex::matchTail(std::span<const uint3
           break;
         ++common;
       }
-      if (common < minimumMatch_)
+      if (common < kCrossMinimumMatch)
         continue;
 
       const bool hasCont =

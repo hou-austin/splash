@@ -995,8 +995,10 @@ class NativeBackend:
             if job.constraint is not None
             else wire.ConstraintMode.NONE
         )
-        budget = self._thinking_budget(job)
+        budget, passive = self._thinking_budget(job)
         flags = job.flags
+        if passive:
+            flags |= wire.RequestFlag.THINKING_PASSIVE
         if budget is not None and job.chat_format.reasoning_returns:
             flags |= wire.RequestFlag.THINKING_RETURNS
         if budget is not None and job.chat_format.think_header_ids:
@@ -1038,7 +1040,8 @@ class NativeBackend:
         if budget is not None:
             budget = max(budget, job.chat_format.least_budget)
         # A model that opens its reasoning itself spends the opening's tokens first, less those the prompt wrote.
-        # A budget past the output limit closes nothing, but strict thinking still needs one.
+        # A budget past the output limit closes nothing, but strict thinking still needs one; unbudgeted thinking
+        # requests carry a passive budget so the engine can track thinking spans without affecting generation.
         chat_format = job.chat_format
         opening = 0
         if budget is not None and not job.thinking:
@@ -1046,16 +1049,30 @@ class NativeBackend:
             if chat_format.prompt_opens:
                 opening -= _begun(job.prompt_tokens, chat_format.budget_start_ids)
         if budget is None or budget + opening >= max_new:
-            if not job.flags & wire.RequestFlag.STRICT_THINKING:
-                return None
-            budget = max_new
-        return wire.ThinkingBudget(
-            budget,
-            self.thinking_end or (chat_format.think_end_id,),
-            chat_format.call_open_id
-            if job.may_call_tools and chat_format.calls_in_reasoning
-            else chat_format.think_end_id,
-            chat_format.budget_start_ids,
+            if job.flags & wire.RequestFlag.STRICT_THINKING:
+                budget = max_new
+                passive = False
+            elif not job.score_tokens and (
+                job.thinking or chat_format.opens_own_reasoning
+            ):
+                budget = max_new
+                passive = True
+            else:
+                return None, False
+        else:
+            passive = False
+        return (
+            wire.ThinkingBudget(
+                budget,
+                (chat_format.think_end_id,)
+                if passive
+                else (self.thinking_end or (chat_format.think_end_id,)),
+                chat_format.call_open_id
+                if job.may_call_tools and chat_format.calls_in_reasoning
+                else chat_format.think_end_id,
+                chat_format.budget_start_ids,
+            ),
+            passive,
         )
 
     def release_weights(self, timeout=5.0):

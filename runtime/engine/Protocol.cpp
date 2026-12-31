@@ -349,6 +349,17 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
     return invalid(IssueCode::InvalidConstraint,
                    "only unconstrained generation with a thinking budget can think strictly");
   }
+  // Passive thinking tracks open/close spans without capping thinking or altering stop tokens.
+  if (request.flags & RequestThinkingPassive) {
+    if (scoring || !request.thinkingBudget) {
+      return invalid(IssueCode::InvalidCount,
+                     "only generation with a thinking budget can track thinking passively");
+    }
+    if (request.flags & RequestStrictThinking) {
+      return invalid(IssueCode::InvalidConstraint,
+                     "passive thinking cannot combine with strict thinking");
+    }
+  }
   // Thinking opens again where the budget's start does.
   if ((request.flags & RequestThinkingReturns) &&
       (!request.thinkingBudget || request.thinkingBudget->start.empty())) {

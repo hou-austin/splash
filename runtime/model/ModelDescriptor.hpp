@@ -22,7 +22,6 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -97,27 +96,6 @@ struct ModelDescriptor final {
   }
   [[nodiscard]] kv::Formats kvFormats() const noexcept {
     return std::visit([](const auto &layout) { return layout.kvFormats; }, target);
-  }
-  // Passive thinking block delimiters matching server/chat_format.py for cross-session lookup filtering.
-  [[nodiscard]] ThinkingTags thinkingTags() const noexcept {
-    return std::visit(
-        [](const auto &layout) -> ThinkingTags {
-          using T = std::decay_t<decltype(layout)>;
-          if constexpr (std::is_same_v<T, Qwen3_8Layout> || std::is_same_v<T, Qwen3_6MoeLayout> ||
-                        std::is_same_v<T, Qwen4ExpLayout>)
-            return {.start = {248068}, .startCount = 1, .end = 248069, .alsoEnds = 248058};
-          else if constexpr (std::is_same_v<T, FlintLayout>)
-            return {.start = {150006}, .startCount = 1, .end = 150007};
-          else if constexpr (std::is_same_v<T, Inkling2LoopLayout>)
-            return {.start = {200001, 200008}, .startCount = 2, .end = 200010};
-          else if constexpr (std::is_same_v<T, MuseGlimmerLayout>)
-            return {.start = {200022, 140680, 328, 19669, 200023}, .startCount = 5, .end = 200007};
-          else if constexpr (std::is_same_v<T, NemoChonkLayout>)
-            return {.start = {34}, .startCount = 1, .end = 35, .alsoEnds = 9};
-          else
-            return {};
-        },
-        target);
   }
   [[nodiscard]] bool valid() const noexcept;
 };

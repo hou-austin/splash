@@ -37,7 +37,12 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
         self.assertEqual(error["message"], message)
 
     def frames(self, runtime):
-        return [request.frame.thinking_budget for request in runtime.requests]
+        return [
+            None
+            if request.frame.flags & wire.RequestFlag.THINKING_PASSIVE
+            else request.frame.thinking_budget
+            for request in runtime.requests
+        ]
 
     def test_chat_and_responses_carry_the_budget_of_a_thinking_request(self):
         harness, runtime = self.harness()

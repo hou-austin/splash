@@ -94,7 +94,7 @@ public:
     bool operator==(const CrossMatch &) const = default;
   };
 
-  explicit GlobalLookupIndex(uint32_t capacity = 0, uint32_t minimumMatch = kCrossMinimumMatch);
+  explicit GlobalLookupIndex(uint32_t capacity = 0);
 
   // Appends tokens belonging to `requestId` under tenant `salt`. Emits `kBoundarySentinel` whenever
   // `requestId` or `salt` changes or `contiguous` is false. No-op while in post-reclaim cooldown.
@@ -112,7 +112,7 @@ public:
   }
 
   // Read-only O(1) multi-scale probe (12-gram then 5-gram) scoped to `salt`, skipping positions owned by
-  // `excludeRequestId` (pass 0 to allow any request). Requires at least `minimumMatch_` matching tokens.
+  // `excludeRequestId` (pass 0 to allow any request). Requires at least `kCrossMinimumMatch` matching tokens.
   [[nodiscard]] CrossMatch matchTail(std::span<const uint32_t> tail, uint64_t excludeRequestId = 0,
                                      ModelCacheSalt salt = {}) const noexcept;
   // O(1) continuation cursor check: advances `prevEnd` by `newlyCommitted` without hash probes when the ring
@@ -124,7 +124,6 @@ public:
   [[nodiscard]] std::span<const uint32_t> proposals(CrossMatch match, uint32_t count) const noexcept;
 
   [[nodiscard]] uint32_t capacity() const noexcept { return cap_; }
-  [[nodiscard]] uint32_t minimumMatch() const noexcept { return minimumMatch_; }
   [[nodiscard]] uint64_t generation() const noexcept { return generation_; }
   [[nodiscard]] uint64_t liveTokens() const noexcept {
     const uint64_t oldest = oldestLivePos();
@@ -170,7 +169,6 @@ private:
   uint32_t mirror_ = 0;
   uint32_t buckets12_ = 0;
   uint32_t mask12_ = 0;
-  uint32_t minimumMatch_ = kCrossMinimumMatch;
   std::vector<uint32_t> ring_;
   std::vector<Slot> table5_;
   std::vector<Slot> table12_;
@@ -186,91 +184,6 @@ private:
   ModelCacheSalt lastSalt_{};
   AwakeClock::duration reclaimCooldown_ = kDefaultReclaimCooldown;
   std::optional<AwakeClock::time_point> reclaimCooldownUntil_;
-};
-
-// Zero-allocation passive filter that skips thinking-block tokens when ingesting into the shared ring,
-// keeping non-thinking output and tool-call openings (`alsoEnds`) intact without bridging across skips.
-struct ThinkingFilter final {
-  bool open = false;
-  bool broke = false;
-  uint8_t startMatched = 0;
-
-  void seedFromPromptTail(const ThinkingTags &tags, std::span<const uint32_t> promptTail) noexcept {
-    open = false;
-    broke = false;
-    startMatched = 0;
-    if (!tags.enabled())
-      return;
-    for (const uint32_t tok : promptTail) {
-      if (open) {
-        if (tok == tags.end || (tags.alsoEnds != ThinkingTags::kNoToken && tok == tags.alsoEnds))
-          open = false;
-      } else if (tok == tags.start[startMatched]) {
-        if (++startMatched == tags.startCount) {
-          open = true;
-          startMatched = 0;
-        }
-      } else {
-        startMatched = (tok == tags.start[0]) ? 1 : 0;
-      }
-    }
-  }
-
-  template <class EmitSpan>
-  uint64_t filter(const ThinkingTags &tags, std::span<const uint32_t> tokens, EmitSpan &&emitSpan) {
-    if (tokens.empty())
-      return 0;
-    if (!tags.enabled()) {
-      emitSpan(tokens, false);
-      return 0;
-    }
-    uint64_t skipped = 0;
-    size_t runStart = 0;
-    size_t runLen = 0;
-    const auto flush = [&] {
-      if (!runLen)
-        return;
-      emitSpan(tokens.subspan(runStart, runLen), broke);
-      broke = false;
-      runLen = 0;
-    };
-    for (size_t i = 0; i < tokens.size(); ++i) {
-      const uint32_t tok = tokens[i];
-      if (open) {
-        if (tok == tags.end) {
-          open = false;
-          ++skipped;
-          broke = true;
-        } else if (tags.alsoEnds != ThinkingTags::kNoToken && tok == tags.alsoEnds) {
-          open = false;
-          broke = true;
-          runStart = i;
-          runLen = 1;
-        } else {
-          ++skipped;
-          broke = true;
-        }
-        continue;
-      }
-      if (tok == tags.start[startMatched]) {
-        if (++startMatched == tags.startCount) {
-          flush();
-          open = true;
-          startMatched = 0;
-          ++skipped;
-          broke = true;
-          continue;
-        }
-      } else {
-        startMatched = (tok == tags.start[0]) ? 1 : 0;
-      }
-      if (!runLen)
-        runStart = i;
-      ++runLen;
-    }
-    flush();
-    return skipped;
-  }
 };
 
 // How a lookup token compares with the draft's candidates at its depth.

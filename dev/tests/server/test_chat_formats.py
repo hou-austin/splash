@@ -2685,8 +2685,15 @@ class FlintServingTests(ServingCase):
             frames += harness.frames
         budget = wire.ThinkingBudget(3, (42,), 42, (40,))
         self.assertEqual(
-            [frame.thinking_budget for frame in frames], [None, budget, budget, budget]
+            [
+                None
+                if frame.flags & wire.RequestFlag.THINKING_PASSIVE
+                else frame.thinking_budget
+                for frame in frames
+            ],
+            [None, budget, budget, budget],
         )
+        self.assertTrue(bool(frames[0].flags & wire.RequestFlag.THINKING_PASSIVE))
         self.assertFalse(
             any(frame.flags & wire.RequestFlag.THINKING_RETURNS for frame in frames)
         )
@@ -2765,10 +2772,11 @@ class InklingServingTests(ServingCase):
             with self.subTest(**fields):
                 harness.chat(**fields)
                 frame = harness.frames[-1]
-                self.assertEqual(frame.thinking_budget, expected)
-                # Without a budget, the frame says nothing of its blocks.
-                returns = frame.flags & wire.RequestFlag.THINKING_RETURNS
-                self.assertEqual(bool(returns), expected is not None)
+                passive = bool(frame.flags & wire.RequestFlag.THINKING_PASSIVE)
+                self.assertEqual(None if passive else frame.thinking_budget, expected)
+                self.assertEqual(passive, expected is None)
+                # Active and passive budgets both mark returning thinking blocks.
+                self.assertTrue(bool(frame.flags & wire.RequestFlag.THINKING_RETURNS))
 
     def test_messages_and_responses_keep_the_blocks_in_order(self):
         harness = self.harness(*[self.RETURNING] * 2)
@@ -3048,9 +3056,11 @@ class MuseServingTests(ServingCase):
                 message = harness.chat(**fields)["choices"][0]["message"]
                 self.assertEqual(message["reasoning_content"], "Check.")
                 frame = harness.frames[-1]
-                self.assertEqual(frame.thinking_budget, budget)
-                # Without a budget, the frame says nothing of its messages.
-                self.assertEqual(frame.flags & flags, self.HEADER if budget else 0)
+                passive = bool(frame.flags & wire.RequestFlag.THINKING_PASSIVE)
+                self.assertEqual(None if passive else frame.thinking_budget, budget)
+                self.assertEqual(passive, budget is None)
+                # Active and passive budgets both carry the header flag, never strict thinking.
+                self.assertEqual(frame.flags & flags, self.HEADER)
         self.assertEqual(
             {
                 record["reasoning"]["thinking"]

@@ -156,7 +156,7 @@ inline constexpr uint32_t kMaximumThinkingStartTokens = 8;
 // A spent budget excludes the recipient after these tokens, so they must fit the sampling kernel's context.
 static_assert(kMaximumThinkingStartTokens - 2 <= SPLASH_EXCLUSION_CONTEXT_TOKENS);
 
-// These share the request flags word with the RequestFlag bits, to which bit 4 is left.
+// These share the request flags word with the RequestFlag bits (bits 0, 2-4 and 6).
 // Asks for PromptProgressEvents.
 inline constexpr uint32_t kReturnProgressFlag = 1U << 1;
 // The request ends with its image spans' frame counts.

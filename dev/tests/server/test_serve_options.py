@@ -504,27 +504,6 @@ class ServeOptionsTests(unittest.TestCase):
             ),
         )
 
-    def test_thinking_tags_match_chat_formats(self):
-        from server import chat_format
-
-        descriptor = (ROOT / "runtime/model/ModelDescriptor.hpp").read_text()
-        body = descriptor[descriptor.index("thinkingTags()") :]
-        cases = (
-            ("Qwen4ExpLayout", chat_format.QWEN, (248068,)),
-            ("FlintLayout", chat_format.FLINT, chat_format.FLINT.think_start_ids),
-            ("Inkling2LoopLayout", chat_format.INKLING2, chat_format.INKLING2.think_start_ids),
-            ("MuseGlimmerLayout", chat_format.MUSE_GLIMMER, chat_format.MUSE_GLIMMER.think_header_ids),
-            ("NemoChonkLayout", chat_format.NEMOCHONK, chat_format.NEMOCHONK.think_start_ids),
-        )
-        for layout, fmt, start in cases:
-            with self.subTest(layout=layout):
-                start_str = ", ".join(str(t) for t in start)
-                expected = f".start = {{{start_str}}}, .startCount = {len(start)}, .end = {fmt.think_end_id}"
-                if fmt.calls_in_reasoning:
-                    expected += f", .alsoEnds = {fmt.call_open_id}"
-                pos = body.index(layout)
-                self.assertIn(expected, body[pos : pos + 200])
-
     def test_concurrent_requests_are_the_engines(self):
         # The server leaves the option out at its default.
         source = (ROOT / "runtime/metal/abi/ExecutionGeometry.h").read_text()

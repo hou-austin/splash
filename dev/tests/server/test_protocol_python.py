@@ -642,6 +642,13 @@ class ProtocolPythonTests(unittest.TestCase):
                     )
                     self.assertEqual(len(encoded) + 16, len(wire))
                 self.assertEqual(decode_client(encoded), request)
+        passive = replace(
+            example_request(),
+            flags=p.RequestFlag.THINKING_PASSIVE
+            | p.RequestFlag.THINKING_RETURNS
+            | p.RequestFlag.THINKING_HEADER,
+        )
+        self.assertEqual(decode_client(p.serialize_message(passive)), passive)
 
     def test_a_value_its_field_cannot_hold_is_the_request_s_error(self):
         # Whether a value it holds may be asked, the engine checks (protocol_test.cpp).

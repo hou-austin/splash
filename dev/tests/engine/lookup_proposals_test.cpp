@@ -452,8 +452,8 @@ std::vector<uint32_t> crossProposalsOf(const GlobalLookupIndex &index, CrossMatc
 }
 
 void globalLookupSentinelAndMinimumMatch() {
-  GlobalLookupIndex index(128, GlobalLookupIndex::kCrossMinimumMatch);
-  require(index.capacity() == 128 && index.minimumMatch() == 5, "capacity or minimumMatch mismatch");
+  GlobalLookupIndex index(128);
+  require(index.capacity() == 128, "capacity mismatch");
 
   // Session 1 appends 10..17; Session 2 appends 20..27. Sentinel must stand between them.
   index.append(1, kDefaultSalt, std::vector<uint32_t>{10, 11, 12, 13, 14, 15, 16, 17});
@@ -485,7 +485,7 @@ void globalLookupSentinelAndMinimumMatch() {
 }
 
 void globalLookupTenantSaltIsolation() {
-  GlobalLookupIndex index(4096, 5);
+  GlobalLookupIndex index(4096);
   constexpr ModelCacheSalt kTenantA{0x1111222233334444ULL, 0x5555666677778888ULL};
   constexpr ModelCacheSalt kTenantB{0xaaaa1111bbbb2222ULL, 0xcccc3333dddd4444ULL};
   constexpr ModelCacheSalt kPrivateOptOut{0xdeadbeefcafebabeULL, 0x0123456789abcdefULL};
@@ -523,7 +523,7 @@ void globalLookupTenantSaltIsolation() {
 }
 
 void globalLookupSelfExclusionAndMultiScale() {
-  GlobalLookupIndex index(4096, 5);
+  GlobalLookupIndex index(4096);
   // Session 1 writes suffix [100..105] followed by [901, 902].
   index.append(1, kDefaultSalt, std::vector<uint32_t>{100, 101, 102, 103, 104, 105, 901, 902});
   // Session 2 writes the exact same suffix [100..105] more recently followed by [801, 802].
@@ -569,7 +569,7 @@ void globalLookupSelfExclusionAndMultiScale() {
 }
 
 void globalLookupContinuationCursor() {
-  GlobalLookupIndex index(512, 5);
+  GlobalLookupIndex index(512);
   constexpr ModelCacheSalt kSalt{7, 11};
   std::vector<uint32_t> block(30);
   for (uint32_t i = 0; i < 30; ++i)
@@ -617,7 +617,7 @@ void globalLookupContinuationCursor() {
 
 void globalLookupRingWrapAndWarmOverlap() {
   // Small ring of capacity 32 to test mirror-tail zero-copy proposals across wraparound boundary.
-  GlobalLookupIndex index(32, 5);
+  GlobalLookupIndex index(32);
   require(index.capacity() == 32, "capacity was not 32");
 
   // Write 24 padding tokens (positions 1..24 -> indices 1..24).
@@ -646,7 +646,7 @@ void globalLookupRingWrapAndWarmOverlap() {
 
   // Warm restoredTokens overlap: simulate a prompt with 100 cached tokens + 10 new tokens where only
   // [restoredTokens - kLongestMatch .. end) is ingested.
-  GlobalLookupIndex warmIndex(512, 5);
+  GlobalLookupIndex warmIndex(512);
   std::vector<uint32_t> prompt(110);
   for (uint32_t i = 0; i < 110; ++i)
     prompt[i] = 1000 + i;
@@ -706,79 +706,10 @@ void lazyDecayAndSampledWarmup() {
   require(std::fabs(actual - expected) < 1e-6F, "lazy scalar decay diverged across renormalization");
 }
 
-void thinkingFilterSkipsBlocksAndPreservesToolCalls() {
-  using splash::model::ThinkingFilter;
-  using splash::model::ThinkingTags;
-  const auto collect = [](ThinkingFilter &filter, const ThinkingTags &tags, std::span<const uint32_t> tokens,
-                          std::vector<std::vector<uint32_t>> &spans, std::vector<bool> &breaks) {
-    return filter.filter(tags, tokens, [&](std::span<const uint32_t> s, bool broke) {
-      spans.emplace_back(s.begin(), s.end());
-      breaks.push_back(broke);
-    });
-  };
-
-  // Qwen prompt-opened <think> -> prose -> </think> -> answer, and <think> -> <tool_call> (alsoEnds kept).
-  const ThinkingTags qwen{.start = {248068}, .startCount = 1, .end = 248069, .alsoEnds = 248058};
-  {
-    ThinkingFilter f;
-    f.seedFromPromptTail(qwen, std::array<uint32_t, 3>{74455, 248068, 198});
-    require(f.open, "Qwen prompt ending with <think> did not seed open=true");
-    std::vector<std::vector<uint32_t>> spans;
-    std::vector<bool> breaks;
-    const uint64_t skipped =
-        collect(f, qwen, std::array<uint32_t, 6>{10, 11, 248069, 20, 21, 22}, spans, breaks);
-    require(skipped == 3 && !f.open && spans == std::vector<std::vector<uint32_t>>{{20, 21, 22}} &&
-                breaks == std::vector<bool>{true},
-            "Qwen </think> did not skip prose+close and mark contiguity break");
-  }
-  {
-    ThinkingFilter f;
-    f.seedFromPromptTail(qwen, std::array<uint32_t, 2>{248068, 198});
-    std::vector<std::vector<uint32_t>> spans;
-    std::vector<bool> breaks;
-    const uint64_t skipped = collect(f, qwen, std::array<uint32_t, 4>{10, 248058, 30, 31}, spans, breaks);
-    require(skipped == 1 && !f.open && spans == std::vector<std::vector<uint32_t>>{{248058, 30, 31}} &&
-                breaks == std::vector<bool>{true},
-            "Qwen alsoEnds (<tool_call>) was not preserved after closing thinking");
-  }
-  {
-    // enable_thinking=False closes <think></think> in the prompt tail.
-    ThinkingFilter f;
-    f.seedFromPromptTail(qwen, std::array<uint32_t, 4>{248068, 198, 248069, 271});
-    require(!f.open, "Qwen prompt with empty <think></think> seeded open=true");
-  }
-
-  // Multi-token start (Inkling2) + returning thinking blocks + no false bridging in GlobalLookupIndex.
-  const ThinkingTags inkling{.start = {200001, 200008}, .startCount = 2, .end = 200010};
-  {
-    ThinkingFilter f;
-    std::vector<std::vector<uint32_t>> spans;
-    std::vector<bool> breaks;
-    const uint64_t skipped = collect(
-        f, inkling,
-        std::array<uint32_t, 10>{100, 101, 200001, 200008, 900, 901, 200010, 200, 201, 202}, spans, breaks);
-    require(skipped == 4 && !f.open &&
-                spans == std::vector<std::vector<uint32_t>>{{100, 101, 200001}, {200, 201, 202}} &&
-                breaks == std::vector<bool>{false, true},
-            "multi-token start filter did not split cleanly across thinking block");
-
-    GlobalLookupIndex ring(256, 5);
-    ThinkingFilter ringFilter;
-    bool any = false;
-    const std::vector<uint32_t> stream{10, 11, 12, 13, 248068, 99, 248069, 14, 15, 16, 17};
-    ringFilter.filter(qwen, stream, [&](std::span<const uint32_t> s, bool broke) {
-      ring.append(1, kDefaultSalt, s, any && !broke);
-      any = true;
-    });
-    require(ring.matchTail(std::vector<uint32_t>{10, 11, 12, 13, 14}, 2, kDefaultSalt) == CrossMatch{},
-            "tokens before and after skipped thinking block bridged falsely");
-  }
-}
-
 void globalLookupReclamationAndAutoSizing() {
   using Config = splash::model::CrossLookupConfig;
   // 1. Lazy allocation + host-pressure reclamation + anti-thrash cooldown.
-  GlobalLookupIndex index(1024, 5);
+  GlobalLookupIndex index(1024);
   index.setReclaimCooldown(std::chrono::seconds(60));
   require(index.approximateHostBytes() == 0 && index.liveTokens() == 0 && index.reclaimMemory() == 0,
           "empty GlobalLookupIndex allocated eagerly or reclaimed nonzero bytes");
@@ -814,7 +745,7 @@ void globalLookupReclamationAndAutoSizing() {
           "index did not recover cleanly after reclaim cooldown expired");
 
   // 2. Bounded salt-span table under heavy multi-tenant alternation: strictly within hostBytesFor, zero cross-salt leak.
-  GlobalLookupIndex multiTenant(65536, 5);
+  GlobalLookupIndex multiTenant(65536);
   const std::vector<uint32_t> pattern{500, 501, 502, 503, 504, 505, 506, 507};
   for (uint64_t tenant = 1; tenant <= 5000; ++tenant) {
     std::vector<uint32_t> tokens = pattern;
@@ -880,7 +811,6 @@ int main(int argc, char **argv) {
     globalLookupContinuationCursor();
     globalLookupRingWrapAndWarmOverlap();
     lazyDecayAndSampledWarmup();
-    thinkingFilterSkipsBlocksAndPreservesToolCalls();
     globalLookupReclamationAndAutoSizing();
   } catch (const std::exception &error) {
     std::cerr << "lookup_proposals_test: FAIL: " << error.what() << '\n';

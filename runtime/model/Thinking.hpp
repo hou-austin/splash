@@ -55,15 +55,21 @@ struct Thinking final {
 }
 
 // Commits a step's selected tokens, in order; `read` and `pending` came before them. A block that
-// closes leaves its unspent thinking tokens to the next.
-inline void commitThinking(std::optional<Thinking> &thinking, uint32_t flags, ConstraintMode constraint,
-                           std::span<const uint32_t> read, std::optional<uint32_t> pending,
-                           std::span<const uint32_t> selected) {
+// closes leaves its unspent thinking tokens to the next. Returns a bitmask where bit `i` (i < 32)
+// is set iff `selected[i]` belongs to a thinking block (opening, prose, or closing `budget.end.back()`,
+// excluding a distinct `budget.alsoEnds` so tool-call openings stay outside thinking).
+inline uint32_t commitThinking(std::optional<Thinking> &thinking, uint32_t flags, ConstraintMode constraint,
+                               std::span<const uint32_t> read, std::optional<uint32_t> pending,
+                               std::span<const uint32_t> selected) {
   const bool returns = (flags & RequestThinkingReturns) != 0;
   const bool header = (flags & RequestThinkingHeader) != 0;
+  const bool passive = (flags & RequestThinkingPassive) != 0;
+  uint32_t thinkingMask = 0;
   for (size_t at = 0; at < selected.size() && thinking; ++at) {
     const uint32_t token = selected[at];
     ThinkingBudget &budget = thinking->budget;
+    const bool wasOpen = thinking->open;
+    bool alsoEnded = false;
     if (!thinking->open && returns) {
       thinking->open = header ? tokensEndWith(read, pending, selected.first(at + 1), budget.start)
                               : token == budget.start.back();
@@ -72,20 +78,27 @@ inline void commitThinking(std::optional<Thinking> &thinking, uint32_t flags, Co
     } else if (!thinking->open) {
       thinking.reset();
     } else if (token == budget.end.back() || token == budget.alsoEnds) {
+      alsoEnded = token != budget.end.back();
       if (returns) {
         thinking->open = false;
         thinking->endSelected = 0;
       } else {
         thinking.reset();
       }
-    } else if (budget.tokens) {
-      --budget.tokens;
-    } else if (token == budget.end[thinking->endSelected]) {
-      ++thinking->endSelected;
-    } else if (!thinkingEndWaits(*thinking, constraint)) {
-      throw std::logic_error("thinking went past its budget");
+    } else if (!passive) {
+      if (budget.tokens) {
+        --budget.tokens;
+      } else if (token == budget.end[thinking->endSelected]) {
+        ++thinking->endSelected;
+      } else if (!thinkingEndWaits(*thinking, constraint)) {
+        throw std::logic_error("thinking went past its budget");
+      }
     }
+    const bool nowOpen = thinking && thinking->open;
+    if ((nowOpen || (wasOpen && !alsoEnded)) && at < 32)
+      thinkingMask |= uint32_t{1} << at;
   }
+  return thinkingMask;
 }
 
 // Sets `policy`'s thinking cutoff and excluded token: with n thinking tokens left, row n of the
@@ -93,7 +106,7 @@ inline void commitThinking(std::optional<Thinking> &thinking, uint32_t flags, Co
 inline void thinkingPolicy(ops::SamplingPolicy &policy, const std::optional<Thinking> &thinking, uint32_t flags,
                            ConstraintMode constraint, std::span<const uint32_t> read,
                            std::optional<uint32_t> pending) noexcept {
-  if (!thinking)
+  if (!thinking || (flags & RequestThinkingPassive))
     return;
   const ThinkingBudget &budget = thinking->budget;
   if (thinking->open) {
@@ -117,7 +130,8 @@ inline void thinkingPolicy(ops::SamplingPolicy &policy, const std::optional<Thin
   return (flags & RequestStrictThinking) != 0 && thinking && thinking->open;
 }
 [[nodiscard]] inline ops::ThinkingEnds thinkingEnds(const std::optional<Thinking> &thinking, uint32_t flags) noexcept {
-  if (!thinking || (thinking->budget.start.empty() && !thinksStrictly(thinking, flags)))
+  if (!thinking || (flags & RequestThinkingPassive) ||
+      (thinking->budget.start.empty() && !thinksStrictly(thinking, flags)))
     return {};
   const ThinkingBudget &budget = thinking->budget;
   if (!thinking->open)
